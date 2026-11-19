@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.2] - 2026-11-20
+
+### Fixed
+- **Fresh installs crashed.** `mcp>=1.0.0` let pip/uvx resolve `mcp 2.x`, which has no `mcp.server.fastmcp`, so `antigravity-bridge` failed at import. The dependency is now `mcp>=1.22.0,<2`. The floor was measured: 1.22.0 passes the full suite with current pydantic, while 1.10.0 fails at import (`eval_type_backport`).
+- **Build floor.** `setuptools>=77` is required for the SPDX `license` string; the redundant `wheel` build requirement is dropped.
+
+### Added
+- `py.typed` marker so type checkers use the bridge's annotations.
+- CI jobs that install the built wheel outside the repo and complete an MCP `initialize` handshake, and one that runs the suite against the lowest supported `mcp`.
+- PyPI metadata: sharper summary, keywords, `Typing :: Typed`/`Environment`/`Framework` classifiers, Changelog and Security project URLs, `license-files`.
+
+### Changed
+- Removed dead `package-data` globs; the topic classifier now reads `Software Development`.
+- Workflows use Node 24 actions (`checkout@v7`, `setup-python@v7`, `action-gh-release@v3`), pip caching, read-only token permissions and cancel superseded CI runs.
+
 ## [1.2.1] - 2026-06-20
 
 ### Changed
@@ -190,6 +205,10 @@ src/
 - **Issues**: [https://github.com/FojleRabbiRabib/Antigravity-Bridge/issues](https://github.com/FojleRabbiRabib/Antigravity-Bridge/issues)
 - **MCP Protocol**: [https://modelcontextprotocol.io/](https://modelcontextprotocol.io/)
 
+[Unreleased]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/compare/v1.2.2...HEAD
+[1.2.2]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/compare/v1.2.1...v1.2.2
+[1.2.1]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/compare/v1.2.0...v1.2.1
+[1.2.0]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/releases/tag/v1.1.1
 [1.1.0]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/releases/tag/v1.1.0
 [1.0.2]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/releases/tag/v1.0.2

@@ -69,7 +69,7 @@ python3 -c "import src; print('Package works!')"
 - **Adaptive Timeout**: Defaults to 120 seconds; override per call or via env var
 - **Attachment Guardrails**: Inline mode enforces byte/quantity caps; `at_command` mode lets Antigravity CLI manage files
 - **Fail-Fast**: Clear error messages with simple error handling
-- **Zero Dependencies**: Only `mcp>=1.0.0` and external Antigravity CLI
+- **Zero Dependencies**: Only `mcp>=1.22.0,<2` and external Antigravity CLI
 
 ### Module Structure
 ```
@@ -216,4 +216,4 @@ All four tools return a structured `AgyResult` (`{success, output, model, warnin
 - **License**: Apache 2.0
 - **Author**: Fojle Rabbi Rabib
 - **Python**: 3.10+
-- **Dependencies**: `mcp>=1.0.0`
+- **Dependencies**: `mcp>=1.22.0,<2`

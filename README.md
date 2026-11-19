@@ -16,7 +16,7 @@ A lightweight MCP (Model Context Protocol) server that enables AI coding assista
 - **Stateless Operation**: No sessions, caching, or complex state management (optional conversation continuation is caller-driven)
 - **Production Ready**: Async, non-blocking execution with retries, health checks, structured logging, and metrics; runs `agy --print` under a pseudo-TTY to work around upstream headless-hang bug #318
 - **Secure by Default**: Path containment, directory allowlisting, query + model validation, and binary-file guards; permission-skipping is opt-in
-- **Minimal Dependencies**: Only requires `mcp>=1.0.0` and Antigravity CLI
+- **Minimal Dependencies**: Only requires `mcp>=1.22.0,<2` and Antigravity CLI
 - **Easy Deployment**: Support for both `uvx` and traditional `pip` installation
 - **Universal MCP Compatibility**: Works with Claude Code, Cursor, VS Code, Windsurf, Cline, Void, Cherry Studio, Augment, Roo Code, Zencoder, and any MCP-compatible client
 - **Modern Python**: Python 3.10+ with type hints and pathlib
@@ -312,7 +312,7 @@ Zencoder menu → `Tools` → `Add Custom MCP`
 - **Adaptive Timeout**: Defaults to 600 seconds, overridable per request or via env var
 - **Attachment Guardrails**: Inline mode enforces byte/quantity caps; `@` mode delegates to Antigravity CLI
 - **Fail-Fast**: Clear error messages with simple error handling
-- **Zero Extra Dependencies**: Only `mcp>=1.0.0` beyond the Antigravity CLI
+- **Zero Extra Dependencies**: Only `mcp>=1.22.0,<2` beyond the Antigravity CLI
 
 ### Module Structure
 ```
