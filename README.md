@@ -78,7 +78,7 @@ All configuration is done through environment variables prefixed with `ANTIGRAVI
 | `ANTIGRAVITY_BRIDGE_HEALTH_CHECK` | `true` | Cached one-time `agy --version` preflight |
 | `ANTIGRAVITY_BRIDGE_FORCE_TTY` | `false` | Run `agy --print` over plain pipes by default (reliable on current agy). Set `true` to force a pseudo-TTY only if your agy build hangs headless (upstream bug #318, agy ≤1.0.6 / Windows) |
 | `ANTIGRAVITY_BRIDGE_ALIGN_PRINT_TIMEOUT` | `true` | Pass `--print-timeout` so `agy --print` aborts on its own when the bridge timeout elapses |
-| `ANTIGRAVITY_BRIDGE_MAX_RETRIES` | `2` | Retries on transient failures (0 disables) |
+| `ANTIGRAVITY_BRIDGE_MAX_RETRIES` | `2` | Retries on network errors and empty output (0 disables). Timeouts and resumed conversations are never retried |
 | `ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE` | `0.5` | Exponential backoff base (seconds) |
 | `ANTIGRAVITY_BRIDGE_MAX_QUERY_LENGTH` | `100000` | Max prompt length (chars) |
 | `ANTIGRAVITY_BRIDGE_LOG_LEVEL` | `INFO` | Logging level |

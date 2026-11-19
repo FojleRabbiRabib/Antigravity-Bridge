@@ -57,6 +57,7 @@ def clear_env_vars(monkeypatch):
         "ANTIGRAVITY_BRIDGE_HEALTH_CHECK",
         "ANTIGRAVITY_BRIDGE_ALIGN_PRINT_TIMEOUT",
         "ANTIGRAVITY_BRIDGE_MAX_RETRIES",
+        "ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE",
     ]:
         monkeypatch.delenv(v, raising=False)
     # Keep execute tests isolated from the cached health probe.
@@ -424,6 +425,186 @@ async def test_retry_zero_retries(monkeypatch):
     monkeypatch.setattr(cli.asyncio, "sleep", _noop_sleep)
     await cli._run_with_retry(["agy"], ".", 5, settings)
     assert len(calls) == 1
+
+
+# Real agy output when its own --print-timeout fires (captured 2026-11-20, exit 3):
+# it reports the failure as non-retryable.
+_AGY_PRINT_TIMEOUT_TEXT = (
+    "Antigravity CLI Error: [agy] print timeout after 1s with turn in progress; "
+    "returning partial output\n"
+    "error: print timeout after 1s with the turn still in progress; the response "
+    "is partial\n"
+    'AGY_ERROR: {"short_error":"print timeout after 1s with the turn still in '
+    'progress; the response is partial","status":"DEADLINE_EXCEEDED",'
+    '"retryable":false,"reason":"print_timeout"}'
+)
+
+
+def _spy_run(monkeypatch, cli, result):
+    """Patch the executor to always return ``result``; return the call list."""
+    calls = []
+
+    async def fake_run(cmd, cwd, timeout, *, use_pty=False):
+        calls.append(1)
+        return result
+
+    monkeypatch.setattr(cli, "_run_agy_async", fake_run)
+    monkeypatch.setattr(cli.asyncio, "sleep", _noop_sleep)
+    return calls
+
+
+async def test_retry_never_retries_a_timeout(monkeypatch):
+    """Regression: a timeout was retried up to max_retries times, re-running a
+    side-effecting agent and multiplying the wait (3 spawns for one timeout)."""
+    import src.cli as cli
+
+    settings = cli.config.load_settings()
+    assert settings.max_retries == 2
+    calls = _spy_run(
+        monkeypatch, cli, cli._ExecResult(False, cli._timeout_message(5), "", True)
+    )
+    result = await cli._run_with_retry(["agy"], ".", 5, settings)
+    assert not result.success
+    assert len(calls) == 1
+
+
+async def test_retry_never_retries_agys_own_print_timeout(monkeypatch):
+    import src.cli as cli
+
+    settings = cli.config.load_settings()
+    calls = _spy_run(
+        monkeypatch, cli, cli._ExecResult(False, _AGY_PRINT_TIMEOUT_TEXT, "")
+    )
+    await cli._run_with_retry(["agy"], ".", 5, settings)
+    assert len(calls) == 1
+
+
+async def test_retry_retries_empty_output_until_exhausted(monkeypatch):
+    """The empty-output drop is intermittent, so it IS retried (max_retries+1
+    spawns), explicitly rather than via a substring match."""
+    import src.cli as cli
+
+    settings = cli.config.load_settings()
+    calls = _spy_run(
+        monkeypatch, cli, cli._ExecResult(False, cli.NO_OUTPUT_MESSAGE, "")
+    )
+    result = await cli._run_with_retry(["agy"], ".", 5, settings)
+    assert result.output == cli.NO_OUTPUT_MESSAGE
+    assert len(calls) == settings.max_retries + 1
+
+
+async def test_retry_disabled_by_allow_retry_false(monkeypatch):
+    import src.cli as cli
+
+    settings = cli.config.load_settings()
+    calls = _spy_run(
+        monkeypatch, cli, cli._ExecResult(False, cli.NO_OUTPUT_MESSAGE, "")
+    )
+    await cli._run_with_retry(["agy"], ".", 5, settings, allow_retry=False)
+    assert len(calls) == 1
+    calls = _spy_run(
+        monkeypatch, cli, cli._ExecResult(False, "Error: connection reset", "")
+    )
+    await cli._run_with_retry(["agy"], ".", 5, settings, allow_retry=False)
+    assert len(calls) == 1
+
+
+async def test_retry_backoff_doubles_between_attempts(monkeypatch):
+    import src.cli as cli
+
+    settings = cli.config.load_settings()
+    sleeps = []
+
+    async def rec(delay):
+        sleeps.append(delay)
+
+    calls = _spy_run(
+        monkeypatch, cli, cli._ExecResult(False, "Error: connection reset", "")
+    )
+    monkeypatch.setattr(cli.asyncio, "sleep", rec)
+    await cli._run_with_retry(["agy"], ".", 5, settings)
+    assert len(calls) == 3
+    assert sleeps == [0.5, 1.0]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Antigravity CLI Error: connection reset by peer",
+        "Antigravity CLI Error: Network is unreachable",
+        "Antigravity CLI Error: unexpected EOF",
+        "Antigravity CLI Error: service unavailable",
+        "Antigravity CLI Error: read ECONNRESET",
+        "Antigravity CLI Error: dial tcp: ECONNREFUSED",
+        "Antigravity CLI Error: connection_reset",
+        "Antigravity CLI Error: Connections to host failed",
+        "Antigravity CLI Error: socket hang up",
+        # agy's structured flag says retry even without a matching word.
+        'AGY_ERROR: {"status":"DEADLINE_EXCEEDED","retryable":true}',
+    ],
+)
+def test_is_transient_error_true_for_network_failures(message):
+    import src.cli as cli
+
+    assert cli.is_transient_error(message)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "",
+        "Antigravity CLI Error: bad syntax",
+        "Error: Antigravity CLI command timed out after 5 seconds.",
+        "Antigravity CLI Error: request timeout",
+        # Timeouts of any kind are never retried, connect-level ones included.
+        "Antigravity CLI Error: read ETIMEDOUT",
+        "Antigravity CLI Error: dial tcp: i/o timeout",
+        "Antigravity CLI Error: TLS handshake timeout",
+        "Antigravity CLI Error: preset not found",  # 'reset' inside a word
+        "Antigravity CLI Error: geofence thereof",  # 'eof' inside words
+        "Please retry later",  # 'retry' alone is not a transient signal
+        _AGY_PRINT_TIMEOUT_TEXT,
+        # An explicit non-retryable flag wins over a transient-looking word.
+        'Antigravity CLI Error: connection reset {"retryable": false}',
+    ],
+)
+def test_is_transient_error_false_otherwise(message):
+    import src.cli as cli
+
+    assert not cli.is_transient_error(message)
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_allow"),
+    [
+        ({}, True),
+        ({"conversation_id": "abc"}, False),
+        ({"continue_last": True}, False),
+    ],
+)
+async def test_conversation_calls_disable_retry(
+    monkeypatch, tmp_path, kwargs, expected_allow
+):
+    """Resuming a conversation must not retry: agy may already hold the turn, so
+    a retry would append a duplicate user message."""
+    import src.cli as cli
+
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "agy")
+    seen = []
+
+    async def fake_retry(
+        cmd, cwd, timeout, settings, rid, *, use_pty=False, allow_retry=True
+    ):
+        seen.append(allow_retry)
+        return cli._ExecResult(True, "OK", "")
+
+    monkeypatch.setattr(cli, "_run_with_retry", fake_retry)
+    await cli.execute_antigravity_simple_async("Hi", str(tmp_path), **kwargs)
+    (tmp_path / "f.txt").write_text("x")
+    await cli.execute_antigravity_with_files_async(
+        "Hi", str(tmp_path), ["f.txt"], **kwargs
+    )
+    assert seen == [expected_allow, expected_allow]
 
 
 # ---------------------------------------------------------------------------
@@ -859,7 +1040,9 @@ async def test_force_tty_true_routes_through_pty(monkeypatch, tmp_path):
     monkeypatch.setenv("ANTIGRAVITY_BRIDGE_HEALTH_CHECK", "false")
     seen = {}
 
-    async def fake_retry(cmd, cwd, timeout, settings, rid, *, use_pty=False):
+    async def fake_retry(
+        cmd, cwd, timeout, settings, rid, *, use_pty=False, allow_retry=True
+    ):
         seen["use_pty"] = use_pty
         return cli._ExecResult(True, "OK", "")
 
@@ -881,7 +1064,9 @@ async def test_force_tty_default_routes_through_pipes(monkeypatch, tmp_path):
     monkeypatch.setenv("ANTIGRAVITY_BRIDGE_HEALTH_CHECK", "false")
     seen = {}
 
-    async def fake_retry(cmd, cwd, timeout, settings, rid, *, use_pty=False):
+    async def fake_retry(
+        cmd, cwd, timeout, settings, rid, *, use_pty=False, allow_retry=True
+    ):
         seen["use_pty"] = use_pty
         return cli._ExecResult(True, "OK", "")
 
@@ -899,7 +1084,9 @@ async def test_models_ignores_force_tty(monkeypatch, tmp_path):
     monkeypatch.setenv("ANTIGRAVITY_BRIDGE_HEALTH_CHECK", "false")
     seen = {}
 
-    async def fake_retry(cmd, cwd, timeout, settings, rid, *, use_pty=False):
+    async def fake_retry(
+        cmd, cwd, timeout, settings, rid, *, use_pty=False, allow_retry=True
+    ):
         seen["use_pty"] = use_pty
         return cli._ExecResult(True, "Gemini 3.5 Flash", "")
 

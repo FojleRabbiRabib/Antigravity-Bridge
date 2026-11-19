@@ -40,7 +40,8 @@ HEALTH_FAILED_HINT = (
 # long-run output-drop, same family as upstream bug #318). That is not a real
 # success — there is no response to return — so we surface this actionable
 # failure instead of a silent, misleading "success" string. The wording
-# contains "no output" so it stays greppable (and could be opted into retry).
+# contains "no output" so it stays greppable. It is retried explicitly (see
+# _run_with_retry), not through the transient-marker match.
 NO_OUTPUT_MESSAGE = (
     "Antigravity CLI produced no output. This is a known intermittent issue "
     "with `agy --print` in headless/long-running contexts (the response can "
@@ -57,17 +58,19 @@ _health_cache: bool | None = None
 _health_lock = asyncio.Lock()
 
 _AUTH_MARKERS = ("authentication", "auth", "unauthorized", "login", "credential")
-_TRANSIENT_MARKERS = (
-    "connection",
-    "network",
-    "timeout",
-    "timed out",
-    "eof",
-    "reset",
-    "temporary",
-    "retry",
-    "unavailable",
+# Network-level failures only, matched as words (letters on either side do not
+# count, so "preset" and "thereof" miss while "ECONNRESET" and "connection_reset"
+# hit). Timeouts of any kind, including connect/handshake timeouts, are
+# deliberately absent: a timed-out agent may already have edited files, so
+# re-running it repeats side effects and multiplies the wait (agy's own print
+# timeout reports "retryable": false).
+_TRANSIENT_RE = re.compile(
+    r"(?<![a-z])(?:connections?|network|eof|reset|unavailable"
+    r"|econn(?:reset|refused|aborted)|socket hang up)(?![a-z])"
 )
+# agy's structured errors carry an explicit retryable flag; it wins over words.
+_NOT_RETRYABLE_RE = re.compile(r'"retryable"\s*:\s*false')
+_RETRYABLE_RE = re.compile(r'"retryable"\s*:\s*true')
 
 
 class _ExecResult(NamedTuple):
@@ -118,7 +121,9 @@ def _is_auth_error(message: str) -> bool:
 def is_transient_error(message: str) -> bool:
     """Whether an error message looks like a retryable/transient failure."""
     low = message.lower()
-    return any(marker in low for marker in _TRANSIENT_MARKERS)
+    if _NOT_RETRYABLE_RE.search(low):
+        return False
+    return bool(_RETRYABLE_RE.search(low) or _TRANSIENT_RE.search(low))
 
 
 async def _run_with_retry(
@@ -129,22 +134,25 @@ async def _run_with_retry(
     request_id: str = "",
     *,
     use_pty: bool = False,
+    allow_retry: bool = True,
 ) -> _ExecResult:
     """Run ``agy`` with bounded retry on transient failures.
 
-    Authentication errors and non-transient errors are returned immediately.
+    Retried: network-level errors and the empty-output drop. Never retried:
+    timeouts, authentication errors, anything else, and every failure when
+    ``allow_retry`` is false (a resumed conversation may already hold the turn).
     Exponential backoff is applied between retries (``base * 2**attempt``).
     """
     attempt = 0
     while True:
         result = await _run_agy_async(cmd, cwd, timeout, use_pty=use_pty)
-        if result.success:
+        if result.success or result.timed_out or not allow_retry:
             return result
         if _is_auth_error(result.output):
             return result
         if attempt >= settings.max_retries:
             return result
-        if not is_transient_error(result.output):
+        if result.output != NO_OUTPUT_MESSAGE and not is_transient_error(result.output):
             return result
         backoff = settings.retry_backoff_base * (2**attempt)
         logger.warning(
@@ -566,7 +574,13 @@ async def execute_antigravity_simple_outcome_async(
     request_id = observability.new_request_id()
     start = time.monotonic()
     result = await _run_with_retry(
-        cmd, directory, timeout, settings, request_id, use_pty=settings.force_tty
+        cmd,
+        directory,
+        timeout,
+        settings,
+        request_id,
+        use_pty=settings.force_tty,
+        allow_retry=not (conversation_id or continue_last),
     )
     used_model = model or settings.model
     _record(request_id, start, result, tool="agy_consult", model=used_model)
@@ -661,7 +675,13 @@ async def execute_antigravity_with_files_outcome_async(
     request_id = observability.new_request_id()
     start = time.monotonic()
     result = await _run_with_retry(
-        cmd, directory, timeout, settings, request_id, use_pty=settings.force_tty
+        cmd,
+        directory,
+        timeout,
+        settings,
+        request_id,
+        use_pty=settings.force_tty,
+        allow_retry=not (conversation_id or continue_last),
     )
     used_model = model or settings.model
     _record(

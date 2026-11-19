@@ -143,7 +143,7 @@ All environment variables prefixed with `ANTIGRAVITY_BRIDGE_`:
 | `ANTIGRAVITY_BRIDGE_ALLOWED_DIRS` | _(empty = unrestricted)_ | Directory allowlist (comma/colon-separated) |
 | `ANTIGRAVITY_BRIDGE_HEALTH_CHECK` | `true` | Cached `agy --version` preflight |
 | `ANTIGRAVITY_BRIDGE_FORCE_TTY` | `false` | Run `agy --print` over plain pipes by default (reliable on current agy; a PTY forces TUI mode where agy can exit without flushing the response). Set `true` only if your agy build hangs headless (upstream bug #318, agy ≤1.0.6 / Windows). |
-| `ANTIGRAVITY_BRIDGE_MAX_RETRIES` | `2` | Retries on transient failures |
+| `ANTIGRAVITY_BRIDGE_MAX_RETRIES` | `2` | Retries on network errors and empty output. Timeouts and resumed conversations (`conversation_id`/`continue_last`) are never retried |
 | `ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE` | `0.5` | Exponential backoff base (s) |
 | `ANTIGRAVITY_BRIDGE_MAX_QUERY_LENGTH` | `100000` | Max prompt length (chars) |
 | `ANTIGRAVITY_BRIDGE_LOG_LEVEL` | `INFO` | Logging level |
