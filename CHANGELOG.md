@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - **Fresh installs crashed.** `mcp>=1.0.0` let pip/uvx resolve `mcp 2.x`, which has no `mcp.server.fastmcp`, so `antigravity-bridge` failed at import. The dependency is now `mcp>=1.22.0,<2`. The floor was measured: 1.22.0 passes the full suite with current pydantic, while 1.10.0 fails at import (`eval_type_backport`).
+- **Every explicit `model=` was rejected.** `agy models` prints a header line and `<slug><TAB><Display Name>` rows, but the bridge cached whole lines, so no valid model name ever matched. Model names are now parsed from the display-name column and the header is ignored; `agy_list_models` returns one display name per line and no longer caches junk. Covered by a real-output regression fixture, edge-case tests and an opt-in live contract test (`ANTIGRAVITY_BRIDGE_LIVE_TESTS=1`).
 - **Build floor.** `setuptools>=77` is required for the SPDX `license` string; the redundant `wheel` build requirement is dropped.
 
 ### Added

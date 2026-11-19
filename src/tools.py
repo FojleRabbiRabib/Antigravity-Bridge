@@ -12,6 +12,7 @@ and ``@mcp.completion``.
 
 import asyncio
 import json
+import re
 import signal
 import sys
 from typing import Any
@@ -115,6 +116,26 @@ _models_cache: list[str] | None = None
 _models_lock = asyncio.Lock()
 
 
+# A model row: an identifier-like slug, a tab, then the display name.
+_MODEL_ROW = re.compile(r"^[A-Za-z0-9][\w.\-]*\t\s*(\S.*)$")
+
+
+def _parse_models(text: str) -> list[str]:
+    """Extract display names from ``agy models`` output.
+
+    Each model row is ``<slug><TAB><Display Name>``; the display name is the
+    value the ``model`` parameter requires. Anything else (the
+    ``Fetching available models...`` header, error banners, even ones that
+    contain a tab) is ignored.
+    """
+    names = []
+    for line in text.splitlines():
+        match = _MODEL_ROW.match(line.rstrip())
+        if match:
+            names.append(match.group(1).strip())
+    return names
+
+
 async def _fetch_model_names() -> list[str]:
     """Return the model names advertised by ``agy models`` (cached, best-effort).
 
@@ -139,11 +160,11 @@ async def _fetch_model_names() -> list[str]:
         # names.
         if not outcome.success:
             return []
-        stripped = outcome.output.strip()
-        # Don't parse error messages or empty output as model names.
-        if not stripped or stripped.lower().startswith("error:"):
+        # Error banners and empty output contain no tab-separated rows, so they
+        # parse to [] and validation is skipped instead of rejecting every model.
+        names = _parse_models(outcome.output)
+        if not names:
             return []
-        names = [line.strip() for line in stripped.splitlines() if line.strip()]
         _models_cache = names
         return names
 
@@ -407,22 +428,23 @@ async def agy_list_models(ctx: _Ctx) -> AgyResult:
         ctx: MCP request context (injected).
 
     Returns:
-        An :class:`AgyResult` whose ``output`` is the raw ``agy models`` text.
+        An :class:`AgyResult` whose ``output`` lists one model name per line
+        (the exact values accepted by the ``model`` parameter).
     """
     await _notify(ctx, "info", "agy_list_models: enumerating models")
     outcome = await cli.execute_antigravity_models_outcome_async()
     if not outcome.success:
         await _notify(ctx, "error", f"agy_list_models failed: {outcome.output}")
         raise ToolError(outcome.output)
-    # Populate the shared cache as a side effect of a direct listing.
-    global _models_cache
-    _models_cache = [
-        line.strip() for line in outcome.output.splitlines() if line.strip()
-    ]
-    await _notify(ctx, "info", f"agy_list_models: {len(_models_cache)} model(s)")
+    names = _parse_models(outcome.output)
+    if names:
+        # Populate the shared cache as a side effect of a direct listing.
+        global _models_cache
+        _models_cache = names
+    await _notify(ctx, "info", f"agy_list_models: {len(names)} model(s)")
     return AgyResult(
         success=True,
-        output=outcome.output,
+        output="\n".join(names) if names else outcome.output,
         duration_ms=outcome.duration_ms,
     )
 

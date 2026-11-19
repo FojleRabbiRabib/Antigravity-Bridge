@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -338,20 +340,156 @@ async def test_agy_web_search_prepends_instruction(tmp_path, monkeypatch):
 # agy_list_models
 # ---------------------------------------------------------------------------
 
+# Captured from a real `agy models` run (agy 1.x, 2026-11-20): a header line,
+# then `<slug><TAB><Display Name>` rows. Regression fixture: parsing whole lines
+# made every explicit `model=` fail validation.
+_MODELS_OUTPUT = (
+    "Fetching available models...\n"
+    "gemini-3.8-flash-high\tGemini 3.8 Flash (High)\n"
+    "gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)\n"
+    "gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n"
+    "claude-sonnet-4-6\tClaude Sonnet 4.6 (Thinking)\n"
+    "claude-opus-4-6-thinking\tClaude Opus 4.6 (Thinking)\n"
+    "gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n"
+)
+_MODEL_NAMES = [
+    "Gemini 3.8 Flash (High)",
+    "Gemini 3.8 Flash (Medium)",
+    "Gemini 3.8 Flash (Low)",
+    "Claude Sonnet 4.6 (Thinking)",
+    "Claude Opus 4.6 (Thinking)",
+    "GPT-OSS 120B (Medium)",
+]
+
+
+def test_parse_models_real_output_keeps_display_names_and_drops_header():
+    import src.tools as tools
+
+    assert tools._parse_models(_MODELS_OUTPUT) == _MODEL_NAMES
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("", []),
+        ("   \n\n", []),
+        ("Error: agy not found", []),
+        ("Fetching available models...", []),
+        ("plain line without a tab", []),
+        ("slug\t", []),
+        ("slug\t   \n", []),
+        ("slug\tName", ["Name"]),
+        ("slug\t  Padded Name  ", ["Padded Name"]),
+        ("slug\tName\r\nslug2\tName 2\r\n", ["Name", "Name 2"]),
+        ("slug\tName\twith\ttabs", ["Name\twith\ttabs"]),
+        ("\tNo slug", []),
+        ("Error: failed\tcode 1", []),
+        ("has space\tName", []),
+    ],
+)
+def test_parse_models_edge_cases(text, expected):
+    import src.tools as tools
+
+    assert tools._parse_models(text) == expected
+
+
+async def test_validate_model_accepts_every_real_display_name(monkeypatch):
+    import src.tools as tools
+
+    async def fake():
+        return _ok(_MODELS_OUTPUT)
+
+    monkeypatch.setattr(tools.cli, "execute_antigravity_models_outcome_async", fake)
+    tools._models_cache = None
+    for name in _MODEL_NAMES:
+        await tools._validate_model(name)
+
+
+@pytest.mark.parametrize(
+    "bad", ["gemini-3.8-flash-low", "Gemini 3.8 Flash", "Fetching available models..."]
+)
+async def test_validate_model_rejects_slugs_partials_and_header(monkeypatch, bad):
+    import src.tools as tools
+
+    async def fake():
+        return _ok(_MODELS_OUTPUT)
+
+    monkeypatch.setattr(tools.cli, "execute_antigravity_models_outcome_async", fake)
+    tools._models_cache = None
+    with pytest.raises(tools.ToolError):
+        await tools._validate_model(bad)
+
+
+async def test_consult_with_real_model_list_reaches_agy(tmp_path, monkeypatch):
+    """End to end: validation against the real list, then the model reaches the
+    outcome call unchanged (regression for 'every model= is rejected')."""
+    import src.tools as tools
+
+    async def fake_models():
+        return _ok(_MODELS_OUTPUT)
+
+    seen = {}
+
+    async def fake_consult(*args, **kwargs):
+        seen["args"] = args
+        return _ok("answer")
+
+    monkeypatch.setattr(
+        tools.cli, "execute_antigravity_models_outcome_async", fake_models
+    )
+    monkeypatch.setattr(
+        tools.cli, "execute_antigravity_simple_outcome_async", fake_consult
+    )
+    tools._models_cache = None
+    result = await tools.agy_consult(
+        "Hi", str(tmp_path), None, model="Gemini 3.8 Flash (Low)"
+    )
+    assert result.output == "answer"
+    assert "Gemini 3.8 Flash (Low)" in seen["args"]
+
+
+async def test_list_models_header_only_does_not_poison_cache(monkeypatch):
+    import src.tools as tools
+
+    async def fake():
+        return _ok("Fetching available models...")
+
+    monkeypatch.setattr(tools.cli, "execute_antigravity_models_outcome_async", fake)
+    tools._models_cache = None
+    result = await tools.agy_list_models(None)
+    assert tools._models_cache is None
+    assert result.output == "Fetching available models..."
+
+
+@pytest.mark.skipif(
+    shutil.which("agy") is None
+    or os.environ.get("ANTIGRAVITY_BRIDGE_LIVE_TESTS") != "1",
+    reason="live test: set ANTIGRAVITY_BRIDGE_LIVE_TESTS=1 with agy installed",
+)
+async def test_live_agy_models_parse_and_validate():
+    """Opt-in contract test against the real agy: the output format must still
+    parse, and every listed model must validate."""
+    import src.tools as tools
+
+    tools._models_cache = None
+    names = await tools._fetch_model_names()
+    assert names, "agy models produced no parseable rows: format changed?"
+    for name in names:
+        await tools._validate_model(name)
+
 
 async def test_agy_list_models_delegates(tmp_path, monkeypatch):
     import src.tools as tools
 
     async def fake():
-        return _ok("Gemini 3.5 Flash\nClaude Sonnet 4.6")
+        return _ok(_MODELS_OUTPUT)
 
     monkeypatch.setattr(tools.cli, "execute_antigravity_models_outcome_async", fake)
     result = await tools.agy_list_models(None)
     assert isinstance(result, tools.AgyResult)
-    assert "Gemini" in result.output
+    assert result.output == "\n".join(_MODEL_NAMES)
     # Listing also primes the completion cache as a side effect.
-    assert tools._models_cache is not None
-    assert "Gemini 3.5 Flash" in tools._models_cache
+    assert tools._models_cache == _MODEL_NAMES
 
 
 # ---------------------------------------------------------------------------
@@ -527,7 +665,7 @@ async def test_fetch_model_names_caches(tmp_path, monkeypatch):
 
     async def fake_models():
         calls.append(1)
-        return _ok("Model A\nModel B")
+        return _ok("Fetching available models...\na\tModel A\nb\tModel B")
 
     monkeypatch.setattr(
         tools.cli, "execute_antigravity_models_outcome_async", fake_models
@@ -549,7 +687,7 @@ async def test_fetch_model_names_no_thundering_herd(tmp_path, monkeypatch):
     async def fake_models():
         calls.append(1)
         await asyncio.sleep(0.02)  # widen the race window
-        return _ok("Model A\nModel B")
+        return _ok("a\tModel A\nb\tModel B")
 
     monkeypatch.setattr(
         tools.cli, "execute_antigravity_models_outcome_async", fake_models
@@ -579,7 +717,7 @@ async def test_completion_suggests_models_for_model_arg(tmp_path, monkeypatch):
     import src.tools as tools
 
     async def fake_models():
-        return _ok("Model A\nModel B")
+        return _ok("a\tModel A\nb\tModel B")
 
     monkeypatch.setattr(
         tools.cli, "execute_antigravity_models_outcome_async", fake_models
