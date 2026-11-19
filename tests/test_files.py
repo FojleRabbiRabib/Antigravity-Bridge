@@ -55,6 +55,28 @@ def test_read_file_truncated(tmp_path, monkeypatch):
     assert "[... truncated ...]" in content
 
 
+def test_read_file_strips_nul_bytes_past_the_binary_sniff(tmp_path):
+    """Regression: a NUL after the 2 KB sniff window passed the text check and
+    later made the spawn raise 'embedded null byte'."""
+    f = tmp_path / "late_nul.txt"
+    f.write_bytes(b"a" * 3000 + b"\x00" + b"b" * 10)
+    content, truncated, _used = files.read_file_for_inline(str(f))
+    assert truncated is False
+    assert "\x00" not in content
+    assert content == "a" * 3000 + "b" * 10
+
+
+def test_read_file_truncated_strips_nul_bytes(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.config.MAX_INLINE_FILE_BYTES", 10)
+    monkeypatch.setattr("src.config.INLINE_CHUNK_HEAD_BYTES", 6)
+    monkeypatch.setattr("src.config.INLINE_CHUNK_TAIL_BYTES", 6)
+    f = tmp_path / "big.txt"
+    f.write_bytes(b"ab\x00cdefghijkl\x00mn")
+    content, truncated, _used = files.read_file_for_inline(str(f))
+    assert truncated is True
+    assert "\x00" not in content
+
+
 def test_prepare_inline_payload_basic(tmp_path):
     f = tmp_path / "test.py"
     f.write_text("print('hello')", encoding="utf-8")

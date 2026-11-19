@@ -84,7 +84,7 @@ All configuration is done through environment variables prefixed with `ANTIGRAVI
 | `ANTIGRAVITY_BRIDGE_LOG_LEVEL` | `INFO` | Logging level |
 | `ANTIGRAVITY_BRIDGE_LOG_FORMAT` | `text` | `text` or `json` (structured) |
 | `ANTIGRAVITY_BRIDGE_MAX_INLINE_FILE_COUNT` | `30` | Max files in inline mode |
-| `ANTIGRAVITY_BRIDGE_MAX_INLINE_TOTAL_BYTES` | `1048576` (1MB) | Max total inline payload |
+| `ANTIGRAVITY_BRIDGE_MAX_INLINE_TOTAL_BYTES` | `1048576` (1MB) | Max total inline payload. The whole prompt must also fit one command-line argument (131,000 bytes on Linux, 30,000 on Windows); larger prompts get a clear error, use `at_command` mode |
 | `ANTIGRAVITY_BRIDGE_MAX_INLINE_FILE_BYTES` | `524288` (512KB) | Max per-file inline size |
 | `ANTIGRAVITY_BRIDGE_INLINE_HEAD_BYTES` | `65536` (64KB) | Head chunk for truncated files |
 | `ANTIGRAVITY_BRIDGE_INLINE_TAIL_BYTES` | `32768` (32KB) | Tail chunk for truncated files |

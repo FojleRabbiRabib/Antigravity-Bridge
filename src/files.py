@@ -37,7 +37,8 @@ def read_file_for_inline(abs_path: str) -> tuple[str, bool, int]:
 
     if size <= config.MAX_INLINE_FILE_BYTES:
         with abs_path_obj.open(encoding="utf-8", errors="ignore") as handle:
-            content = handle.read()
+            # NUL bytes cannot travel in a command-line argument (spawn raises).
+            content = handle.read().replace("\x00", "")
         return content, truncated, min(size, config.MAX_INLINE_FILE_BYTES)
 
     truncated = True
@@ -51,8 +52,10 @@ def read_file_for_inline(abs_path: str) -> tuple[str, bool, int]:
             handle.seek(max(size - tail_bytes, 0))
             tail = handle.read(tail_bytes)
 
-    head_text = head.decode("utf-8", errors="ignore")
-    tail_text = tail.decode("utf-8", errors="ignore") if tail else ""
+    head_text = head.decode("utf-8", errors="ignore").replace("\x00", "")
+    tail_text = (
+        tail.decode("utf-8", errors="ignore").replace("\x00", "") if tail else ""
+    )
 
     snippet = head_text
     if tail_text:

@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import signal
+import sys
 import time
 from collections.abc import Coroutine
 from dataclasses import dataclass, field
@@ -234,6 +235,38 @@ async def _read_fd_all(fd: int) -> bytes:
     return b"".join(chunks)
 
 
+# The prompt travels as ONE argv string. Linux caps a single argument at 128 KiB
+# (MAX_ARG_STRLEN, including the NUL) and Windows CreateProcess at ~32 KiB; a
+# larger prompt fails at spawn with E2BIG. Measured in UTF-8 bytes.
+MAX_PROMPT_BYTES = 30_000 if sys.platform == "win32" else 131_000
+
+# Children are started in their own session so the whole tree can be killed.
+_NEW_SESSION = hasattr(os, "setsid")
+
+
+def _prompt_size_error(prompt: str, hint: str = "Shorten the query.") -> str | None:
+    """Return an error string if ``prompt`` is too large for one argv string."""
+    size = len(prompt.encode("utf-8", errors="replace"))
+    if size <= MAX_PROMPT_BYTES:
+        return None
+    return (
+        f"Error: prompt is {size} bytes but one command-line argument is limited "
+        f"to {MAX_PROMPT_BYTES}. {hint}"
+    )
+
+
+def _kill_group(pid: int) -> None:
+    """SIGKILL the process group led by ``pid`` (spawned with a new session).
+
+    Unconditional on purpose: a leader that already exited can leave
+    descendants holding the pipes, and the group id (== ``pid``) outlives it.
+    """
+    if not hasattr(os, "killpg"):
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, signal.SIGKILL)
+
+
 def _terminate_process_group(proc: asyncio.subprocess.Process | None) -> None:
     """Forcefully tear down the child and any descendants it spawned."""
     if proc is None or proc.returncode is not None:
@@ -290,6 +323,8 @@ async def _run_agy_pty(cmd: list[str], cwd: str, timeout: int) -> _ExecResult:
             return _ExecResult(False, AGY_INSTALL_HINT, "")
         except NotADirectoryError:
             return _ExecResult(False, f"Error: Directory does not exist: {cwd}", "")
+        except ValueError as exc:  # NUL byte / lone surrogate in an argument
+            return _ExecResult(False, f"Error: invalid command argument: {exc}", "")
         except OSError as exc:
             return _ExecResult(False, f"Error launching Antigravity CLI: {exc}", "")
         finally:
@@ -366,28 +401,36 @@ async def _run_agy_async(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             stdin=asyncio.subprocess.DEVNULL,
+            start_new_session=_NEW_SESSION,
         )
     except FileNotFoundError:
         return _ExecResult(False, AGY_INSTALL_HINT, "")
     except NotADirectoryError:
         return _ExecResult(False, f"Error: Directory does not exist: {cwd}", "")
+    except ValueError as exc:  # NUL byte / lone surrogate in an argument
+        return _ExecResult(False, f"Error: invalid command argument: {exc}", "")
     except OSError as exc:
         return _ExecResult(False, f"Error launching Antigravity CLI: {exc}", "")
 
+    completed = False
     try:
         try:
             stdout_b, stderr_b = await asyncio.wait_for(
                 proc.communicate(), timeout=timeout
             )
+            completed = True
         except asyncio.TimeoutError:
+            _kill_group(proc.pid)
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
             await proc.wait()
             return _ExecResult(False, _timeout_message(timeout), "", True)
     finally:
-        # Ensure the subprocess is never orphaned. Covers cancellation
-        # (CancelledError propagated out of communicate) and any other early
-        # exit while the process is still alive.
+        # Never orphan the tree. Covers cancellation (CancelledError out of
+        # communicate) and any other early exit: kill the whole group even when
+        # the leader is already gone, since descendants can outlive it.
+        if not completed:
+            _kill_group(proc.pid)
         if proc.returncode is None:
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
@@ -436,13 +479,35 @@ def _check_workspace(directory: str, add_dirs: tuple[str, ...] = ()) -> str | No
     except security.SecurityError as exc:
         return f"Error: {exc}"
     for extra in add_dirs:
-        if not Path(extra).is_dir():
-            return f"Error: Directory does not exist: {extra}"
+        resolved = _resolve_add_dir(directory, extra)
+        if resolved is None or not Path(resolved).is_dir():
+            return f"Error: Directory does not exist: {extra!r}"
         try:
-            security.check_allowed_directory(extra, allowed_dirs)
+            security.check_allowed_directory(resolved, allowed_dirs)
         except security.SecurityError as exc:
             return f"Error: {exc}"
     return None
+
+
+def _resolve_add_dir(directory: str, extra: str) -> str | None:
+    """Absolute path of an ``add_dirs`` entry as agy will see it, or None.
+
+    agy runs with ``cwd=directory``, so a relative entry means
+    ``<directory>/<entry>``. Checking it against the server's own cwd instead
+    would validate a different directory than the one agy attaches. ``~`` is
+    not expanded (agy gets no shell expansion). Unresolvable entries (symlink
+    loops, NUL bytes, bad surrogates) return None.
+    """
+    try:
+        return str((Path(directory) / extra).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _resolve_add_dirs(directory: str, add_dirs: tuple[str, ...]) -> tuple[str, ...]:
+    """Resolve entries already accepted by :func:`_check_workspace`."""
+    resolved = (_resolve_add_dir(directory, extra) for extra in add_dirs)
+    return tuple(path for path in resolved if path is not None)
 
 
 def reset_health_cache() -> None:
@@ -553,9 +618,10 @@ async def execute_antigravity_simple_outcome_async(
     continue_last: bool = False,
 ) -> AgyOutcome:
     """Run a simple query and return a structured :class:`AgyOutcome`."""
-    err = _check_workspace(directory, add_dirs=add_dirs)
+    err = _check_workspace(directory, add_dirs=add_dirs) or _prompt_size_error(query)
     if err:
         return AgyOutcome(success=False, output=err, model=model)
+    add_dirs = _resolve_add_dirs(directory, add_dirs)
 
     settings = config.load_settings()
     if settings.health_check and not await ensure_healthy():
@@ -634,6 +700,7 @@ async def execute_antigravity_with_files_outcome_async(
     err = _check_workspace(directory, add_dirs=add_dirs)
     if err:
         return AgyOutcome(success=False, output=err, model=model)
+    add_dirs = _resolve_add_dirs(directory, add_dirs)
 
     if not files_list:
         return AgyOutcome(
@@ -661,6 +728,20 @@ async def execute_antigravity_with_files_outcome_async(
     else:
         at_prompt, warnings = files.prepare_at_command_prompt(directory, files_list)
         combined = "\n\n".join([p for p in [at_prompt, query] if p])
+
+    err = _prompt_size_error(
+        combined,
+        (
+            "Attach fewer or smaller files, or use mode='at_command' so agy reads "
+            "the files itself."
+            if mode_normalized == "inline"
+            else "Shorten the query or attach fewer files."
+        ),
+    )
+    if err:
+        return AgyOutcome(
+            success=False, output=err, warnings=list(warnings), model=model
+        )
 
     cmd = _build_command(
         query=combined,

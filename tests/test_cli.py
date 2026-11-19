@@ -1,10 +1,19 @@
 import asyncio
+import contextlib
+import os
+import signal
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+# The real killpg, kept for the few tests that spawn real processes. Every
+# other test gets a recorder (see ``killpg_calls``): fake processes carry made-up
+# pids and a real ``os.killpg(12345, SIGKILL)`` could hit an unrelated group.
+_REAL_KILLPG = getattr(os, "killpg", None)
 
 
 # ---------------------------------------------------------------------------
@@ -40,9 +49,19 @@ def _patch_exec(monkeypatch, proc, capture=None):
         if capture is not None:
             capture["cmd"] = list(args)
             capture["cwd"] = kwargs.get("cwd")
+            capture["kwargs"] = kwargs
         return proc
 
     monkeypatch.setattr("src.cli.asyncio.create_subprocess_exec", fake_exec)
+
+
+@pytest.fixture(autouse=True)
+def killpg_calls(monkeypatch):
+    """Record killpg calls instead of signalling real process groups."""
+    calls: list[tuple[int, int]] = []
+    if _REAL_KILLPG is not None:
+        monkeypatch.setattr(os, "killpg", lambda pgid, sig: calls.append((pgid, sig)))
+    return calls
 
 
 @pytest.fixture(autouse=True)
@@ -1188,3 +1207,331 @@ def test_normalize_pty_output_strips_osc_sequences():
     # OSC title-set sequence + trailing CR should be removed.
     raw = b"\x1b]0;title\x07Hello\r\n"
     assert cli._normalize_pty_output(raw) == "Hello\n"
+
+
+# ---------------------------------------------------------------------------
+# pipe path: process-group teardown
+# ---------------------------------------------------------------------------
+
+posix_only = pytest.mark.skipif(
+    _REAL_KILLPG is None or not Path("/proc/self/stat").exists(),
+    reason="needs POSIX process groups and /proc",
+)
+
+
+async def test_pipe_spawn_uses_a_new_session(tmp_path, monkeypatch):
+    import src.cli as cli
+
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "agy")
+    cap = {}
+    _patch_exec(monkeypatch, _FakeProc(0, b"Answer\n", b""), cap)
+    await cli.execute_antigravity_simple_async("Hi", str(tmp_path))
+    assert cap["kwargs"]["start_new_session"] is cli._NEW_SESSION
+
+
+@posix_only
+async def test_pipe_timeout_kills_the_process_group(
+    tmp_path, monkeypatch, killpg_calls
+):
+    import src.cli as cli
+
+    _patch_exec(monkeypatch, _TimeoutProc(0, b"", b""))
+    result = await cli._run_agy_async(["agy"], str(tmp_path), 5)
+    assert result.timed_out
+    assert (12345, signal.SIGKILL) in killpg_calls
+
+
+@posix_only
+async def test_pipe_cancel_kills_group_even_if_leader_already_exited(
+    tmp_path, monkeypatch, killpg_calls
+):
+    """The leader can be gone while descendants still hold the pipes."""
+    import src.cli as cli
+
+    class _CancelledProc(_FakeProc):
+        async def communicate(self):
+            raise asyncio.CancelledError()
+
+    _patch_exec(monkeypatch, _CancelledProc(returncode=0))
+    with pytest.raises(asyncio.CancelledError):
+        await cli._run_agy_async(["agy"], str(tmp_path), 5)
+    assert (12345, signal.SIGKILL) in killpg_calls
+
+
+@posix_only
+async def test_pipe_success_does_not_kill_the_group(
+    tmp_path, monkeypatch, killpg_calls
+):
+    import src.cli as cli
+
+    _patch_exec(monkeypatch, _FakeProc(0, b"Answer\n", b""))
+    result = await cli._run_agy_async(["agy"], str(tmp_path), 5)
+    assert result.success
+    assert killpg_calls == []
+
+
+def _alive(pid: int) -> bool:
+    """Whether ``pid`` is running (a zombie counts as dead)."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return state != "Z"
+
+
+@posix_only
+async def test_timeout_reaps_grandchildren_that_outlive_the_leader(
+    tmp_path, monkeypatch
+):
+    """Regression: only the leader was killed, so a descendant holding the pipe
+    kept running after a timeout (orphaned tool processes)."""
+    import src.cli as cli
+
+    monkeypatch.setattr(os, "killpg", _REAL_KILLPG)
+    pidfile = tmp_path / "grandchild.pid"
+    script = f"sleep 300 & echo $! > {pidfile}; exit 0"
+    result = await cli._run_agy_async(["sh", "-c", script], str(tmp_path), 1)
+    grandchild = int(pidfile.read_text())
+    try:
+        assert result.timed_out
+        deadline = time.monotonic() + 3
+        while _alive(grandchild) and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert not _alive(grandchild)
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(grandchild, signal.SIGKILL)
+
+
+# ---------------------------------------------------------------------------
+# spawn errors and argument validity
+# ---------------------------------------------------------------------------
+
+
+async def test_nul_byte_argument_is_a_clean_error_not_a_crash(tmp_path):
+    import src.cli as cli
+
+    result = await cli._run_agy_async(["agy", "--print", "a\x00b"], str(tmp_path), 5)
+    assert not result.success
+    assert "invalid command argument" in result.output
+
+
+async def test_lone_surrogate_argument_is_a_clean_error(tmp_path):
+    import src.cli as cli
+
+    result = await cli._run_agy_async(["agy", "--print", "a\ud800b"], str(tmp_path), 5)
+    assert not result.success
+    assert "invalid command argument" in result.output
+
+
+async def test_pty_spawn_value_error_is_a_clean_error(tmp_path, monkeypatch):
+    import src.cli as cli
+
+    async def boom(*a, **k):
+        raise ValueError("embedded null byte")
+
+    monkeypatch.setattr("src.cli.asyncio.create_subprocess_exec", boom)
+    result = await cli._run_agy_pty(["agy"], str(tmp_path), 5)
+    assert not result.success
+    assert "invalid command argument" in result.output
+
+
+# ---------------------------------------------------------------------------
+# prompt size (one argv string)
+# ---------------------------------------------------------------------------
+
+
+def test_max_prompt_bytes_fits_in_a_real_argv_string():
+    """Contract: the limit constant really is spawnable on this platform."""
+    import subprocess
+
+    import src.cli as cli
+
+    arg = "x" * cli.MAX_PROMPT_BYTES
+    done = subprocess.run([sys.executable, "-c", "pass", arg], check=False)
+    assert done.returncode == 0
+
+
+@pytest.mark.parametrize(
+    ("make_prompt", "too_big"),
+    [
+        (lambda n: "x" * n, False),
+        (lambda n: "x" * (n + 1), True),
+        # Multibyte: fewer characters than the limit, more bytes.
+        (lambda n: "é" * (n // 2 + 1), True),
+        (lambda n: "é" * (n // 2), False),
+    ],
+)
+async def test_oversized_prompt_is_rejected_before_spawn(
+    tmp_path, monkeypatch, make_prompt, too_big
+):
+    import src.cli as cli
+
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "agy")
+    cap = {}
+    _patch_exec(monkeypatch, _FakeProc(0, b"ok\n", b""), cap)
+    out = await cli.execute_antigravity_simple_outcome_async(
+        make_prompt(cli.MAX_PROMPT_BYTES), str(tmp_path)
+    )
+    if too_big:
+        assert not out.success
+        assert "command-line argument" in out.output
+        assert "cmd" not in cap  # nothing was spawned
+    else:
+        assert out.success
+
+
+async def test_oversized_inline_payload_is_rejected_with_a_hint(tmp_path, monkeypatch):
+    """Regression: 200 KB of attached files failed at spawn with the opaque
+    'Argument list too long'."""
+    import src.cli as cli
+
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "agy")
+    monkeypatch.setattr(cli.config, "MAX_INLINE_FILE_BYTES", 1_000_000)
+    monkeypatch.setattr(cli.config, "MAX_INLINE_TOTAL_BYTES", 1_000_000)
+    (tmp_path / "big.txt").write_text("y" * (cli.MAX_PROMPT_BYTES + 5000))
+    cap = {}
+    _patch_exec(monkeypatch, _FakeProc(0, b"ok\n", b""), cap)
+    out = await cli.execute_antigravity_with_files_outcome_async(
+        "Review", str(tmp_path), ["big.txt"]
+    )
+    assert not out.success
+    assert "at_command" in out.output
+    assert "cmd" not in cap
+
+
+# ---------------------------------------------------------------------------
+# add_dirs resolve against the working directory, like agy does
+# ---------------------------------------------------------------------------
+
+
+async def test_relative_add_dir_resolves_against_directory_not_server_cwd(
+    tmp_path, monkeypatch
+):
+    """Regression: the entry was checked against the server's cwd but agy runs
+    with cwd=directory, so a different directory was validated."""
+    import src.cli as cli
+
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "agy")
+    project = tmp_path / "project"
+    other = tmp_path / "other"
+    (project / "shared").mkdir(parents=True)
+    other.mkdir()
+    monkeypatch.chdir(other)
+    cap = {}
+    _patch_exec(monkeypatch, _FakeProc(0, b"ok\n", b""), cap)
+    out = await cli.execute_antigravity_simple_outcome_async(
+        "Hi", str(project), add_dirs=("shared",)
+    )
+    assert out.success
+    # agy receives the absolute, checked path.
+    assert str((project / "shared").resolve()) in cap["cmd"]
+
+
+async def test_relative_add_dir_only_under_server_cwd_is_rejected(
+    tmp_path, monkeypatch
+):
+    import src.cli as cli
+
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "agy")
+    project = tmp_path / "project"
+    other = tmp_path / "other"
+    project.mkdir()
+    (other / "secret").mkdir(parents=True)
+    monkeypatch.chdir(other)
+    cap = {}
+    _patch_exec(monkeypatch, _FakeProc(0, b"ok\n", b""), cap)
+    out = await cli.execute_antigravity_simple_outcome_async(
+        "Hi", str(project), add_dirs=("secret",)
+    )
+    assert not out.success
+    assert "does not exist" in out.output
+    assert "cmd" not in cap
+
+
+async def test_relative_add_dir_escaping_the_allowlist_is_blocked(
+    tmp_path, monkeypatch
+):
+    import src.cli as cli
+
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "agy")
+    allowed = tmp_path / "allowed"
+    (allowed / "proj").mkdir(parents=True)
+    (tmp_path / "outside").mkdir()
+    monkeypatch.setenv("ANTIGRAVITY_BRIDGE_ALLOWED_DIRS", str(allowed))
+    cap = {}
+    _patch_exec(monkeypatch, _FakeProc(0, b"ok\n", b""), cap)
+    out = await cli.execute_antigravity_simple_outcome_async(
+        "Hi", str(allowed / "proj"), add_dirs=("../../outside",)
+    )
+    # The entry exists relative to ``directory``: the allowlist, not a missing
+    # directory, is what must stop it (the old code failed for the wrong reason).
+    assert not out.success
+    assert "not in allowlist" in out.output
+    assert "cmd" not in cap
+
+
+async def test_add_dir_symlink_out_of_the_allowlist_is_blocked(tmp_path, monkeypatch):
+    import src.cli as cli
+
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "agy")
+    allowed = tmp_path / "allowed"
+    (allowed / "proj").mkdir(parents=True)
+    (tmp_path / "outside").mkdir()
+    (allowed / "proj" / "link").symlink_to(tmp_path / "outside")
+    monkeypatch.setenv("ANTIGRAVITY_BRIDGE_ALLOWED_DIRS", str(allowed))
+    cap = {}
+    _patch_exec(monkeypatch, _FakeProc(0, b"ok\n", b""), cap)
+    out = await cli.execute_antigravity_simple_outcome_async(
+        "Hi", str(allowed / "proj"), add_dirs=("link",)
+    )
+    assert not out.success
+    assert "not in allowlist" in out.output
+    assert "cmd" not in cap
+
+
+@pytest.mark.parametrize("entry", ["a\x00b", "\ud800x", "~nosuchuser/x", "loop"])
+async def test_unresolvable_add_dir_is_a_clean_error_not_a_crash(
+    tmp_path, monkeypatch, entry
+):
+    """Regression guard: resolving the entry must never raise (NUL, lone
+    surrogate, unknown ~user, symlink loop)."""
+    import src.cli as cli
+
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "agy")
+    (tmp_path / "loop").symlink_to(tmp_path / "loop")
+    cap = {}
+    _patch_exec(monkeypatch, _FakeProc(0, b"ok\n", b""), cap)
+    out = await cli.execute_antigravity_simple_outcome_async(
+        "Hi", str(tmp_path), add_dirs=(entry,)
+    )
+    assert not out.success
+    assert "does not exist" in out.output
+    assert "cmd" not in cap
+
+
+async def test_oversized_prompt_hint_matches_the_tool(tmp_path, monkeypatch):
+    """consult/web_search have no files or mode: the hint must not mention them."""
+    import src.cli as cli
+
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "agy")
+    out = await cli.execute_antigravity_simple_outcome_async(
+        "x" * (cli.MAX_PROMPT_BYTES + 1), str(tmp_path)
+    )
+    assert not out.success
+    assert "at_command" not in out.output
+    assert "files" not in out.output
+
+
+async def test_oversized_at_command_prompt_does_not_suggest_at_command(
+    tmp_path, monkeypatch
+):
+    import src.cli as cli
+
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "agy")
+    (tmp_path / "f.txt").write_text("x")
+    out = await cli.execute_antigravity_with_files_outcome_async(
+        "q" * (cli.MAX_PROMPT_BYTES + 1), str(tmp_path), ["f.txt"], mode="at_command"
+    )
+    assert not out.success
+    assert "use mode='at_command'" not in out.output

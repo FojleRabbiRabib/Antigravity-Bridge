@@ -149,7 +149,7 @@ All environment variables prefixed with `ANTIGRAVITY_BRIDGE_`:
 | `ANTIGRAVITY_BRIDGE_LOG_LEVEL` | `INFO` | Logging level |
 | `ANTIGRAVITY_BRIDGE_LOG_FORMAT` | `text` | `text` or `json` |
 | `ANTIGRAVITY_BRIDGE_MAX_INLINE_FILE_COUNT` | `30` | Max files in inline mode |
-| `ANTIGRAVITY_BRIDGE_MAX_INLINE_TOTAL_BYTES` | `1048576` | Max total inline payload (1MB) |
+| `ANTIGRAVITY_BRIDGE_MAX_INLINE_TOTAL_BYTES` | `1048576` | Max total inline payload (1MB). The whole prompt must also fit one argv string (`cli.MAX_PROMPT_BYTES`: 131,000 bytes Linux, 30,000 Windows); larger prompts get a clear error |
 | `ANTIGRAVITY_BRIDGE_MAX_INLINE_FILE_BYTES` | `524288` | Max per-file inline size (512KB) |
 | `ANTIGRAVITY_BRIDGE_INLINE_HEAD_BYTES` | `65536` | Head chunk for truncated files (64KB) |
 | `ANTIGRAVITY_BRIDGE_INLINE_TAIL_BYTES` | `32768` | Tail chunk for truncated files (32KB) |
