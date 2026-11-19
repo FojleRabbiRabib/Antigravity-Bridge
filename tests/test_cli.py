@@ -688,6 +688,19 @@ async def test_models_async_runs_subcommand(tmp_path, monkeypatch):
     assert "--print" not in cap["cmd"]
 
 
+async def test_models_listing_never_gets_the_permission_flag(monkeypatch):
+    """A listing runs no tools, so it must not carry
+    --dangerously-skip-permissions even when that is the configured default."""
+    import src.cli as cli
+
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "agy")
+    monkeypatch.setenv("ANTIGRAVITY_BRIDGE_SKIP_PERMISSIONS", "true")
+    cap = {}
+    _patch_exec(monkeypatch, _FakeProc(0, b"a\tModel A\n", b""), cap)
+    await cli.execute_antigravity_models_async()
+    assert cap["cmd"] == ["agy", "models"]
+
+
 async def test_models_async_not_found(monkeypatch):
     import src.cli as cli
 

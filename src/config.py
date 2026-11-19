@@ -11,6 +11,7 @@ Two access patterns coexist:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -57,7 +58,10 @@ def _env_float(name: str, default: float) -> float:
     if raw is None:
         return default
     try:
-        return float(raw)
+        value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError("not finite")
+        return value
     except (TypeError, ValueError):
         logger.warning(
             "Invalid %s value %r (must be a number). Using default %s.",
@@ -210,8 +214,10 @@ def load_settings() -> Settings:
         "ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE",
         os.getenv("ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE", "0.5"),
     )
-    if retry_backoff_base < 0:
-        raise ConfigError("ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE must be >= 0")
+    if not math.isfinite(retry_backoff_base) or retry_backoff_base < 0:
+        raise ConfigError(
+            "ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE must be a finite number >= 0"
+        )
 
     return Settings(
         default_timeout=default_timeout,

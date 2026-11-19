@@ -799,10 +799,8 @@ async def execute_antigravity_models_outcome_async() -> AgyOutcome:
     settings = config.load_settings()
     if settings.health_check and not await ensure_healthy():
         return AgyOutcome(success=False, output=HEALTH_FAILED_HINT)
-    cmd: list[str] = ["agy"]
-    if settings.skip_permissions:
-        cmd.append("--dangerously-skip-permissions")
-    cmd.append("models")
+    # A plain listing never runs tools, so it needs no permission flag.
+    cmd: list[str] = ["agy", "models"]
     timeout = config.coerce_timeout(None)
     request_id = observability.new_request_id()
     start = time.monotonic()

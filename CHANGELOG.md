@@ -19,6 +19,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Large prompts failed with "Argument list too long".** The prompt travels as one command-line argument (128 KiB on Linux). The size is now checked in UTF-8 bytes before spawning and returns a clear error that suggests `mode="at_command"`.
 - **NUL bytes and lone surrogates crashed the spawn.** A NUL after the 2 KB binary sniff window, or a lone surrogate in an argument, raised an uncaught `ValueError`. NULs are stripped from inlined file content and any remaining invalid argument returns a clean error.
 - **`add_dirs` were validated against the wrong directory.** Relative entries were checked against the server's working directory while `agy` resolves them against `directory`. They now resolve against `directory`, and `agy` receives the absolute, checked path.
+- **A disconnected client could discard a result.** A failing MCP log notification (`ctx.info`/`ctx.error`) replaced a result `agy` had already produced, or masked the real error. Notification failures are now ignored.
+- **`agy_web_search` advertised `readOnlyHint=true`.** It runs the same agent with the same permission flags as `agy_consult`, so clients could auto-approve it. It now reports `readOnlyHint=false`.
+- **`ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE` accepted `nan` and `inf`.** Non-finite values are rejected (fallback to the default for the import-time constant, `ConfigError` in `load_settings`).
+- **Text logs hid call metrics.** The default text format printed a bare `agy.call`; duration, success, model and request id are now part of the message, with values escaped so a crafted `model` cannot forge log lines. In JSON output the `message` field carries the same text; the structured keys and `event` are unchanged.
+- **`agy models` no longer receives `--dangerously-skip-permissions`;** a listing runs no tools.
 - **Build floor.** `setuptools>=77` is required for the SPDX `license` string; the redundant `wheel` build requirement is dropped.
 
 ### Added

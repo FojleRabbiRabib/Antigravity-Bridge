@@ -511,6 +511,57 @@ def test_tools_carry_annotations_and_titles():
     assert models.annotations.readOnlyHint is True
 
 
+@pytest.mark.parametrize(
+    "name", ["agy_consult", "agy_consult_with_files", "agy_web_search"]
+)
+def test_tools_that_run_agy_are_not_read_only(name):
+    """Regression: agy_web_search advertised readOnlyHint=True although it runs
+    the same agent (with the same permission flags) as agy_consult, so a client
+    could auto-approve it."""
+    import src.tools as tools
+
+    tool = {t.name: t for t in tools.mcp._tool_manager.list_tools()}[name]
+    assert tool.annotations.readOnlyHint is False
+    assert tool.annotations.openWorldHint is True
+
+
+class _BrokenCtx:
+    """A context whose client has gone away: every log call raises."""
+
+    async def info(self, message, **extra):
+        raise RuntimeError("client disconnected")
+
+    error = warning = debug = info
+
+
+async def test_client_disconnect_does_not_discard_a_successful_result(
+    tmp_path, monkeypatch
+):
+    """Regression: a failing ctx.info replaced a result agy had already produced."""
+    import src.tools as tools
+
+    async def fake(*a, **k):
+        return _ok("the answer")
+
+    monkeypatch.setattr(tools.cli, "execute_antigravity_simple_outcome_async", fake)
+    tools._models_cache = []
+    result = await tools.agy_consult("Hi", str(tmp_path), _BrokenCtx())
+    assert result.output == "the answer"
+
+
+async def test_client_disconnect_keeps_the_real_error(tmp_path, monkeypatch):
+    """Regression: the failing ctx.error masked the actual ToolError message."""
+    import src.tools as tools
+
+    async def fake(*a, **k):
+        return _err("Antigravity CLI Error: real failure")
+
+    monkeypatch.setattr(tools.cli, "execute_antigravity_simple_outcome_async", fake)
+    tools._models_cache = []
+    with pytest.raises(tools.ToolError, match="real failure"):
+        await tools.agy_consult("Hi", str(tmp_path), _BrokenCtx())
+
+
 def test_tool_schema_excludes_ctx_and_forbids_extras():
     """Regression: ``ctx`` must be injected, not exposed as a required arg, and
     the input schema must forbid unknown parameters."""

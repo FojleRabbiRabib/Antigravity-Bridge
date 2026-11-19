@@ -202,7 +202,10 @@ async def _notify(ctx: _Ctx | None, level: str, message: str) -> None:
     if ctx is not None:
         handler = getattr(ctx, level, None)
         if handler is not None:
-            await handler(message)
+            try:
+                await handler(message)
+            except Exception:  # a gone client must never change the tool result
+                observability.get_logger().debug("client log notification failed")
 
 
 # ---------------------------------------------------------------------------
@@ -354,7 +357,7 @@ async def agy_consult_with_files(
     name="agy_web_search",
     title="Antigravity web search",
     description="Look up fresh, current information from the live web via a different AI model with search (Antigravity CLI). Use for recent events, latest docs/APIs, or version-specific details your own knowledge may lack; returns answers with sources.",
-    annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True),
+    annotations=ToolAnnotations(readOnlyHint=False, openWorldHint=True),
     structured_output=True,
 )
 async def agy_web_search(
