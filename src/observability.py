@@ -76,8 +76,14 @@ def new_request_id() -> str:
 
 
 def record_call(**fields: object) -> None:
-    """Emit a structured ``agy.call`` metric record."""
-    _logger.info("agy.call", extra={"event": "agy.call", **fields})
+    """Emit a structured ``agy.call`` metric record.
+
+    The fields are also appended to the message so the default text log format
+    shows them. Values go through ``repr`` so control characters in a caller
+    supplied value (e.g. ``model``) cannot forge extra log lines.
+    """
+    detail = " ".join(f"{key}={value!r}" for key, value in fields.items())
+    _logger.info("agy.call %s", detail, extra={"event": "agy.call", **fields})
 
 
 def get_logger() -> logging.Logger:

@@ -78,6 +78,35 @@ def test_record_call_emits_metric(caplog):
     assert rec.timed_out is False
 
 
+def test_record_call_message_carries_the_fields_for_text_logs(caplog):
+    """Regression: the default text format showed a bare 'agy.call' with no
+    duration, success or model."""
+    from src.observability import record_call
+
+    with caplog.at_level(logging.INFO):
+        record_call(request_id="r1", duration_ms=12.3, success=False, model="M")
+    rec = next(r for r in caplog.records if getattr(r, "event", None) == "agy.call")
+    text = rec.getMessage()
+    assert text.startswith("agy.call ")
+    assert "duration_ms=12.3" in text
+    assert "success=False" in text
+    assert "model='M'" in text
+    assert rec.event == "agy.call"  # JSON consumers still key on the event
+
+
+def test_record_call_message_cannot_forge_log_lines(caplog):
+    """Regression guard: a model name with a newline must stay on one line."""
+    from src.observability import record_call
+
+    with caplog.at_level(logging.INFO):
+        record_call(request_id="r1", model="x\n2026 INFO fake line\r\x1b[31m")
+    rec = next(r for r in caplog.records if getattr(r, "event", None) == "agy.call")
+    text = rec.getMessage()
+    assert "\n" not in text
+    assert "\r" not in text
+    assert "\x1b" not in text
+
+
 def test_get_logger_returns_named_logger():
     from src.observability import LOGGER_NAME, get_logger
 

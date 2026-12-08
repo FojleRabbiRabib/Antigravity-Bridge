@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import re
 import shutil
 import signal
+import sys
 import time
 from collections.abc import Coroutine
 from dataclasses import dataclass, field
@@ -40,7 +42,8 @@ HEALTH_FAILED_HINT = (
 # long-run output-drop, same family as upstream bug #318). That is not a real
 # success — there is no response to return — so we surface this actionable
 # failure instead of a silent, misleading "success" string. The wording
-# contains "no output" so it stays greppable (and could be opted into retry).
+# contains "no output" so it stays greppable. It is retried explicitly (see
+# _run_with_retry), not through the transient-marker match.
 NO_OUTPUT_MESSAGE = (
     "Antigravity CLI produced no output. This is a known intermittent issue "
     "with `agy --print` in headless/long-running contexts (the response can "
@@ -57,17 +60,19 @@ _health_cache: bool | None = None
 _health_lock = asyncio.Lock()
 
 _AUTH_MARKERS = ("authentication", "auth", "unauthorized", "login", "credential")
-_TRANSIENT_MARKERS = (
-    "connection",
-    "network",
-    "timeout",
-    "timed out",
-    "eof",
-    "reset",
-    "temporary",
-    "retry",
-    "unavailable",
+# Network-level failures only, matched as words (letters on either side do not
+# count, so "preset" and "thereof" miss while "ECONNRESET" and "connection_reset"
+# hit). Timeouts of any kind, including connect/handshake timeouts, are
+# deliberately absent: a timed-out agent may already have edited files, so
+# re-running it repeats side effects and multiplies the wait (agy's own print
+# timeout reports "retryable": false).
+_TRANSIENT_RE = re.compile(
+    r"(?<![a-z])(?:connections?|network|eof|reset|unavailable"
+    r"|econn(?:reset|refused|aborted)|socket hang up)(?![a-z])"
 )
+# agy's structured errors carry an explicit retryable flag; it wins over words.
+_NOT_RETRYABLE_RE = re.compile(r'"retryable"\s*:\s*false')
+_RETRYABLE_RE = re.compile(r'"retryable"\s*:\s*true')
 
 
 class _ExecResult(NamedTuple):
@@ -93,6 +98,8 @@ class AgyOutcome:
     warnings: list[str] = field(default_factory=list)
     model: str = ""
     duration_ms: float | None = None
+    conversation_id: str = ""
+    usage: dict[str, int] | None = None
 
 
 def _record(
@@ -118,7 +125,9 @@ def _is_auth_error(message: str) -> bool:
 def is_transient_error(message: str) -> bool:
     """Whether an error message looks like a retryable/transient failure."""
     low = message.lower()
-    return any(marker in low for marker in _TRANSIENT_MARKERS)
+    if _NOT_RETRYABLE_RE.search(low):
+        return False
+    return bool(_RETRYABLE_RE.search(low) or _TRANSIENT_RE.search(low))
 
 
 async def _run_with_retry(
@@ -129,22 +138,25 @@ async def _run_with_retry(
     request_id: str = "",
     *,
     use_pty: bool = False,
+    allow_retry: bool = True,
 ) -> _ExecResult:
     """Run ``agy`` with bounded retry on transient failures.
 
-    Authentication errors and non-transient errors are returned immediately.
+    Retried: network-level errors and the empty-output drop. Never retried:
+    timeouts, authentication errors, anything else, and every failure when
+    ``allow_retry`` is false (a resumed conversation may already hold the turn).
     Exponential backoff is applied between retries (``base * 2**attempt``).
     """
     attempt = 0
     while True:
         result = await _run_agy_async(cmd, cwd, timeout, use_pty=use_pty)
-        if result.success:
+        if result.success or result.timed_out or not allow_retry:
             return result
         if _is_auth_error(result.output):
             return result
         if attempt >= settings.max_retries:
             return result
-        if not is_transient_error(result.output):
+        if result.output != NO_OUTPUT_MESSAGE and not is_transient_error(result.output):
             return result
         backoff = settings.retry_backoff_base * (2**attempt)
         logger.warning(
@@ -226,6 +238,38 @@ async def _read_fd_all(fd: int) -> bytes:
     return b"".join(chunks)
 
 
+# The prompt travels as ONE argv string. Linux caps a single argument at 128 KiB
+# (MAX_ARG_STRLEN, including the NUL) and Windows CreateProcess at ~32 KiB; a
+# larger prompt fails at spawn with E2BIG. Measured in UTF-8 bytes.
+MAX_PROMPT_BYTES = 30_000 if sys.platform == "win32" else 131_000
+
+# Children are started in their own session so the whole tree can be killed.
+_NEW_SESSION = hasattr(os, "setsid")
+
+
+def _prompt_size_error(prompt: str, hint: str = "Shorten the query.") -> str | None:
+    """Return an error string if ``prompt`` is too large for one argv string."""
+    size = len(prompt.encode("utf-8", errors="replace"))
+    if size <= MAX_PROMPT_BYTES:
+        return None
+    return (
+        f"Error: prompt is {size} bytes but one command-line argument is limited "
+        f"to {MAX_PROMPT_BYTES}. {hint}"
+    )
+
+
+def _kill_group(pid: int) -> None:
+    """SIGKILL the process group led by ``pid`` (spawned with a new session).
+
+    Unconditional on purpose: a leader that already exited can leave
+    descendants holding the pipes, and the group id (== ``pid``) outlives it.
+    """
+    if not hasattr(os, "killpg"):
+        return
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(pid, signal.SIGKILL)
+
+
 def _terminate_process_group(proc: asyncio.subprocess.Process | None) -> None:
     """Forcefully tear down the child and any descendants it spawned."""
     if proc is None or proc.returncode is not None:
@@ -282,6 +326,8 @@ async def _run_agy_pty(cmd: list[str], cwd: str, timeout: int) -> _ExecResult:
             return _ExecResult(False, AGY_INSTALL_HINT, "")
         except NotADirectoryError:
             return _ExecResult(False, f"Error: Directory does not exist: {cwd}", "")
+        except ValueError as exc:  # NUL byte / lone surrogate in an argument
+            return _ExecResult(False, f"Error: invalid command argument: {exc}", "")
         except OSError as exc:
             return _ExecResult(False, f"Error launching Antigravity CLI: {exc}", "")
         finally:
@@ -301,7 +347,7 @@ async def _run_agy_pty(cmd: list[str], cwd: str, timeout: int) -> _ExecResult:
 
         try:
             data = await asyncio.wait_for(_read_and_reap(), timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             _terminate_process_group(proc)
             with contextlib.suppress(Exception):
                 await proc.wait()
@@ -358,28 +404,36 @@ async def _run_agy_async(
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             stdin=asyncio.subprocess.DEVNULL,
+            start_new_session=_NEW_SESSION,
         )
     except FileNotFoundError:
         return _ExecResult(False, AGY_INSTALL_HINT, "")
     except NotADirectoryError:
         return _ExecResult(False, f"Error: Directory does not exist: {cwd}", "")
+    except ValueError as exc:  # NUL byte / lone surrogate in an argument
+        return _ExecResult(False, f"Error: invalid command argument: {exc}", "")
     except OSError as exc:
         return _ExecResult(False, f"Error launching Antigravity CLI: {exc}", "")
 
+    completed = False
     try:
         try:
             stdout_b, stderr_b = await asyncio.wait_for(
                 proc.communicate(), timeout=timeout
             )
-        except asyncio.TimeoutError:
+            completed = True
+        except TimeoutError:
+            _kill_group(proc.pid)
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
             await proc.wait()
             return _ExecResult(False, _timeout_message(timeout), "", True)
     finally:
-        # Ensure the subprocess is never orphaned. Covers cancellation
-        # (CancelledError propagated out of communicate) and any other early
-        # exit while the process is still alive.
+        # Never orphan the tree. Covers cancellation (CancelledError out of
+        # communicate) and any other early exit: kill the whole group even when
+        # the leader is already gone, since descendants can outlive it.
+        if not completed:
+            _kill_group(proc.pid)
         if proc.returncode is None:
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
@@ -428,13 +482,35 @@ def _check_workspace(directory: str, add_dirs: tuple[str, ...] = ()) -> str | No
     except security.SecurityError as exc:
         return f"Error: {exc}"
     for extra in add_dirs:
-        if not Path(extra).is_dir():
-            return f"Error: Directory does not exist: {extra}"
+        resolved = _resolve_add_dir(directory, extra)
+        if resolved is None or not Path(resolved).is_dir():
+            return f"Error: Directory does not exist: {extra!r}"
         try:
-            security.check_allowed_directory(extra, allowed_dirs)
+            security.check_allowed_directory(resolved, allowed_dirs)
         except security.SecurityError as exc:
             return f"Error: {exc}"
     return None
+
+
+def _resolve_add_dir(directory: str, extra: str) -> str | None:
+    """Absolute path of an ``add_dirs`` entry as agy will see it, or None.
+
+    agy runs with ``cwd=directory``, so a relative entry means
+    ``<directory>/<entry>``. Checking it against the server's own cwd instead
+    would validate a different directory than the one agy attaches. ``~`` is
+    not expanded (agy gets no shell expansion). Unresolvable entries (symlink
+    loops, NUL bytes, bad surrogates) return None.
+    """
+    try:
+        return str((Path(directory) / extra).resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _resolve_add_dirs(directory: str, add_dirs: tuple[str, ...]) -> tuple[str, ...]:
+    """Resolve entries already accepted by :func:`_check_workspace`."""
+    resolved = (_resolve_add_dir(directory, extra) for extra in add_dirs)
+    return tuple(path for path in resolved if path is not None)
 
 
 def reset_health_cache() -> None:
@@ -464,7 +540,7 @@ async def ensure_healthy() -> bool:
                 stdin=asyncio.subprocess.DEVNULL,
             )
             await asyncio.wait_for(proc.communicate(), timeout=10)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             # The timed-out subprocess is still alive — reap it to avoid leaks.
             # NOTE: this must precede the OSError handler. On Python 3.11+
             # asyncio.TimeoutError aliases the builtin TimeoutError, which is a
@@ -487,6 +563,48 @@ async def ensure_healthy() -> bool:
         return healthy
 
 
+def _parse_agy_json_output(
+    raw: str,
+) -> tuple[bool, str, str, dict[str, int] | None]:
+    """Parse ``agy --output-format json`` stdout when present.
+
+    Returns ``(success, text, conversation_id, usage)``. Falls back to raw text
+    if stdout is not a JSON payload from ``agy`` (e.g. plain-text mocks).
+    """
+    stripped = raw.strip()
+    if not stripped.startswith("{"):
+        return True, stripped, "", None
+    try:
+        payload = json.loads(stripped)
+    except json.JSONDecodeError:
+        return True, stripped, "", None
+    if not isinstance(payload, dict) or (
+        "status" not in payload and "response" not in payload
+    ):
+        return True, stripped, "", None
+
+    conv_id = str(payload.get("conversation_id") or "")
+    raw_usage = payload.get("usage")
+    usage: dict[str, int] | None = None
+    if isinstance(raw_usage, dict):
+        parsed_usage = {
+            str(k): int(v)
+            for k, v in raw_usage.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+        if parsed_usage:
+            usage = parsed_usage
+
+    status = str(payload.get("status") or "").upper()
+    response = str(payload.get("response") or "").strip()
+    if status and status != "SUCCESS":
+        err = payload.get("error") or response or f"status={status}"
+        return False, f"Antigravity CLI Error: {err}", conv_id, usage
+    if not response:
+        return False, NO_OUTPUT_MESSAGE, conv_id, usage
+    return True, response, conv_id, usage
+
+
 def _build_command(
     *,
     query: str,
@@ -497,6 +615,11 @@ def _build_command(
     add_dirs: tuple[str, ...] = (),
     conversation_id: str = "",
     continue_last: bool = False,
+    effort: str = "",
+    agy_mode: str = "",
+    agent: str = "",
+    json_schema: str = "",
+    disable_slash_commands: bool | None = None,
 ) -> list[str]:
     return AgyCommand(
         query=query,
@@ -509,6 +632,16 @@ def _build_command(
         conversation_id=conversation_id,
         continue_last=continue_last,
         align_print_timeout=settings.align_print_timeout,
+        output_format="json",
+        effort=effort or settings.effort,
+        agy_mode=agy_mode or settings.agy_mode,
+        agent=agent or settings.agent,
+        json_schema=json_schema,
+        disable_slash_commands=(
+            settings.disable_slash_commands
+            if disable_slash_commands is None
+            else disable_slash_commands
+        ),
     ).build()
 
 
@@ -520,6 +653,11 @@ async def execute_antigravity_simple_async(
     add_dirs: tuple[str, ...] = (),
     conversation_id: str = "",
     continue_last: bool = False,
+    effort: str = "",
+    agy_mode: str = "",
+    agent: str = "",
+    json_schema: str = "",
+    disable_slash_commands: bool | None = None,
 ) -> str:
     """Backward-compatible string return (delegates to the outcome variant)."""
     return (
@@ -531,6 +669,11 @@ async def execute_antigravity_simple_async(
             add_dirs,
             conversation_id,
             continue_last,
+            effort,
+            agy_mode,
+            agent,
+            json_schema,
+            disable_slash_commands,
         )
     ).output
 
@@ -543,11 +686,17 @@ async def execute_antigravity_simple_outcome_async(
     add_dirs: tuple[str, ...] = (),
     conversation_id: str = "",
     continue_last: bool = False,
+    effort: str = "",
+    agy_mode: str = "",
+    agent: str = "",
+    json_schema: str = "",
+    disable_slash_commands: bool | None = None,
 ) -> AgyOutcome:
     """Run a simple query and return a structured :class:`AgyOutcome`."""
-    err = _check_workspace(directory, add_dirs=add_dirs)
+    err = _check_workspace(directory, add_dirs=add_dirs) or _prompt_size_error(query)
     if err:
         return AgyOutcome(success=False, output=err, model=model)
+    add_dirs = _resolve_add_dirs(directory, add_dirs)
 
     settings = config.load_settings()
     if settings.health_check and not await ensure_healthy():
@@ -562,19 +711,44 @@ async def execute_antigravity_simple_outcome_async(
         add_dirs=add_dirs,
         conversation_id=conversation_id,
         continue_last=continue_last,
+        effort=effort,
+        agy_mode=agy_mode,
+        agent=agent,
+        json_schema=json_schema,
+        disable_slash_commands=disable_slash_commands,
     )
     request_id = observability.new_request_id()
     start = time.monotonic()
     result = await _run_with_retry(
-        cmd, directory, timeout, settings, request_id, use_pty=settings.force_tty
+        cmd,
+        directory,
+        timeout,
+        settings,
+        request_id,
+        use_pty=settings.force_tty,
+        allow_retry=not (conversation_id or continue_last),
     )
     used_model = model or settings.model
-    _record(request_id, start, result, tool="agy_consult", model=used_model)
+    success = result.success
+    output = result.output
+    out_conv_id = ""
+    usage: dict[str, int] | None = None
+    if result.success:
+        success, output, out_conv_id, usage = _parse_agy_json_output(result.output)
+    _record(
+        request_id,
+        start,
+        _ExecResult(success, output, result.stderr, result.timed_out),
+        tool="agy_consult",
+        model=used_model,
+    )
     return AgyOutcome(
-        success=result.success,
-        output=result.output,
+        success=success,
+        output=output,
         model=used_model,
         duration_ms=round((time.monotonic() - start) * 1000.0, 2),
+        conversation_id=out_conv_id,
+        usage=usage,
     )
 
 
@@ -588,6 +762,11 @@ async def execute_antigravity_with_files_async(
     add_dirs: tuple[str, ...] = (),
     conversation_id: str = "",
     continue_last: bool = False,
+    effort: str = "",
+    agy_mode: str = "",
+    agent: str = "",
+    json_schema: str = "",
+    disable_slash_commands: bool | None = None,
 ) -> str:
     """Backward-compatible string return (delegates to the outcome variant)."""
     return (
@@ -601,6 +780,11 @@ async def execute_antigravity_with_files_async(
             add_dirs,
             conversation_id,
             continue_last,
+            effort,
+            agy_mode,
+            agent,
+            json_schema,
+            disable_slash_commands,
         )
     ).output
 
@@ -615,11 +799,17 @@ async def execute_antigravity_with_files_outcome_async(
     add_dirs: tuple[str, ...] = (),
     conversation_id: str = "",
     continue_last: bool = False,
+    effort: str = "",
+    agy_mode: str = "",
+    agent: str = "",
+    json_schema: str = "",
+    disable_slash_commands: bool | None = None,
 ) -> AgyOutcome:
     """Run a file-context query and return a structured :class:`AgyOutcome`."""
     err = _check_workspace(directory, add_dirs=add_dirs)
     if err:
         return AgyOutcome(success=False, output=err, model=model)
+    add_dirs = _resolve_add_dirs(directory, add_dirs)
 
     if not files_list:
         return AgyOutcome(
@@ -648,6 +838,20 @@ async def execute_antigravity_with_files_outcome_async(
         at_prompt, warnings = files.prepare_at_command_prompt(directory, files_list)
         combined = "\n\n".join([p for p in [at_prompt, query] if p])
 
+    err = _prompt_size_error(
+        combined,
+        (
+            "Attach fewer or smaller files, or use mode='at_command' so agy reads "
+            "the files itself."
+            if mode_normalized == "inline"
+            else "Shorten the query or attach fewer files."
+        ),
+    )
+    if err:
+        return AgyOutcome(
+            success=False, output=err, warnings=list(warnings), model=model
+        )
+
     cmd = _build_command(
         query=combined,
         directory=directory,
@@ -657,32 +861,53 @@ async def execute_antigravity_with_files_outcome_async(
         add_dirs=add_dirs,
         conversation_id=conversation_id,
         continue_last=continue_last,
+        effort=effort,
+        agy_mode=agy_mode,
+        agent=agent,
+        json_schema=json_schema,
+        disable_slash_commands=disable_slash_commands,
     )
     request_id = observability.new_request_id()
     start = time.monotonic()
     result = await _run_with_retry(
-        cmd, directory, timeout, settings, request_id, use_pty=settings.force_tty
+        cmd,
+        directory,
+        timeout,
+        settings,
+        request_id,
+        use_pty=settings.force_tty,
+        allow_retry=not (conversation_id or continue_last),
     )
     used_model = model or settings.model
+    success = result.success
+    parsed_output = result.output
+    out_conv_id = ""
+    usage: dict[str, int] | None = None
+    if result.success:
+        success, parsed_output, out_conv_id, usage = _parse_agy_json_output(
+            result.output
+        )
     _record(
         request_id,
         start,
-        result,
+        _ExecResult(success, parsed_output, result.stderr, result.timed_out),
         tool="agy_consult_with_files",
         model=used_model,
     )
 
     if warnings:
         warning_block = "Warnings:\n" + "\n".join(f"- {w}" for w in warnings)
-        output = f"{warning_block}\n\n{result.output}"
+        output = f"{warning_block}\n\n{parsed_output}"
     else:
-        output = result.output
+        output = parsed_output
     return AgyOutcome(
-        success=result.success,
+        success=success,
         output=output,
         warnings=list(warnings),
         model=used_model,
         duration_ms=round((time.monotonic() - start) * 1000.0, 2),
+        conversation_id=out_conv_id,
+        usage=usage,
     )
 
 
@@ -698,10 +923,8 @@ async def execute_antigravity_models_outcome_async() -> AgyOutcome:
     settings = config.load_settings()
     if settings.health_check and not await ensure_healthy():
         return AgyOutcome(success=False, output=HEALTH_FAILED_HINT)
-    cmd: list[str] = ["agy"]
-    if settings.skip_permissions:
-        cmd.append("--dangerously-skip-permissions")
-    cmd.append("models")
+    # A plain listing never runs tools, so it needs no permission flag.
+    cmd: list[str] = ["agy", "models"]
     timeout = config.coerce_timeout(None)
     request_id = observability.new_request_id()
     start = time.monotonic()

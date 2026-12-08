@@ -1,5 +1,7 @@
 import asyncio
 import json
+import os
+import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -86,6 +88,8 @@ async def test_agy_consult_is_async_and_delegates(tmp_path, monkeypatch):
         add_dirs=(),
         conversation_id="",
         continue_last=False,
+        *extra,
+        **kwargs,
     ):
         captured.update(query=query, directory=directory, model=model)
         return _ok("response", model=model)
@@ -114,6 +118,8 @@ async def test_agy_consult_forwards_model(tmp_path, monkeypatch):
         add_dirs=(),
         conversation_id="",
         continue_last=False,
+        *extra,
+        **kwargs,
     ):
         captured["model"] = model
         return _ok("ok", model=model)
@@ -258,6 +264,8 @@ async def test_agy_consult_with_files_delegates(tmp_path, monkeypatch):
         add_dirs=(),
         conversation_id="",
         continue_last=False,
+        *extra,
+        **kwargs,
     ):
         captured.update(mode=mode, files_list=files_list)
         return _ok("review")
@@ -304,6 +312,8 @@ async def test_agy_web_search_prepends_instruction(tmp_path, monkeypatch):
         add_dirs=(),
         conversation_id="",
         continue_last=False,
+        *extra,
+        **kwargs,
     ):
         captured.update(
             query=query,
@@ -338,20 +348,175 @@ async def test_agy_web_search_prepends_instruction(tmp_path, monkeypatch):
 # agy_list_models
 # ---------------------------------------------------------------------------
 
+# Captured from a real `agy models` run (agy 1.x, 2026-11-20): a header line,
+# then `<slug><TAB><Display Name>` rows. Regression fixture: parsing whole lines
+# made every explicit `model=` fail validation.
+_MODELS_OUTPUT = (
+    "Fetching available models...\n"
+    "gemini-3.8-flash-high\tGemini 3.8 Flash (High)\n"
+    "gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)\n"
+    "gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n"
+    "claude-sonnet-4-6\tClaude Sonnet 4.6 (Thinking)\n"
+    "claude-opus-4-6-thinking\tClaude Opus 4.6 (Thinking)\n"
+    "gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n"
+)
+_MODEL_NAMES = [
+    "Gemini 3.8 Flash (High)",
+    "Gemini 3.8 Flash (Medium)",
+    "Gemini 3.8 Flash (Low)",
+    "Claude Sonnet 4.6 (Thinking)",
+    "Claude Opus 4.6 (Thinking)",
+    "GPT-OSS 120B (Medium)",
+]
+
+
+def test_parse_models_real_output_keeps_display_names_and_drops_header():
+    import src.tools as tools
+
+    assert tools._parse_models(_MODELS_OUTPUT) == _MODEL_NAMES
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("", []),
+        ("   \n\n", []),
+        ("Error: agy not found", []),
+        ("Fetching available models...", []),
+        ("plain line without a tab", []),
+        ("slug\t", []),
+        ("slug\t   \n", []),
+        ("slug\tName", ["Name"]),
+        ("slug\t  Padded Name  ", ["Padded Name"]),
+        ("slug\tName\r\nslug2\tName 2\r\n", ["Name", "Name 2"]),
+        ("slug\tName\twith\ttabs", ["Name\twith\ttabs"]),
+        ("\tNo slug", []),
+        ("Error: failed\tcode 1", []),
+        ("has space\tName", []),
+    ],
+)
+def test_parse_models_edge_cases(text, expected):
+    import src.tools as tools
+
+    assert tools._parse_models(text) == expected
+
+
+async def test_validate_model_accepts_every_real_display_name(monkeypatch):
+    import src.tools as tools
+
+    async def fake():
+        return _ok(_MODELS_OUTPUT)
+
+    monkeypatch.setattr(tools.cli, "execute_antigravity_models_outcome_async", fake)
+    tools._models_cache = None
+    for name in _MODEL_NAMES:
+        await tools._validate_model(name)
+
+
+@pytest.mark.parametrize(
+    "slug",
+    [
+        "gemini-3.8-flash-low",
+        "claude-sonnet-4-6",
+    ],
+)
+async def test_validate_model_accepts_every_real_slug(monkeypatch, slug):
+    import src.tools as tools
+
+    async def fake():
+        return _ok(_MODELS_OUTPUT)
+
+    monkeypatch.setattr(tools.cli, "execute_antigravity_models_outcome_async", fake)
+    tools._models_cache = None
+    await tools._validate_model(slug)
+
+
+@pytest.mark.parametrize(
+    "bad", ["sonnet", "Gemini 3.8 Flash", "Fetching available models..."]
+)
+async def test_validate_model_rejects_partials_and_header(monkeypatch, bad):
+    import src.tools as tools
+
+    async def fake():
+        return _ok(_MODELS_OUTPUT)
+
+    monkeypatch.setattr(tools.cli, "execute_antigravity_models_outcome_async", fake)
+    tools._models_cache = None
+    with pytest.raises(tools.ToolError):
+        await tools._validate_model(bad)
+
+
+async def test_consult_with_real_model_list_reaches_agy(tmp_path, monkeypatch):
+    """End to end: validation against the real list, then the model reaches the
+    outcome call unchanged (regression for 'every model= is rejected')."""
+    import src.tools as tools
+
+    async def fake_models():
+        return _ok(_MODELS_OUTPUT)
+
+    seen = {}
+
+    async def fake_consult(*args, **kwargs):
+        seen["args"] = args
+        return _ok("answer")
+
+    monkeypatch.setattr(
+        tools.cli, "execute_antigravity_models_outcome_async", fake_models
+    )
+    monkeypatch.setattr(
+        tools.cli, "execute_antigravity_simple_outcome_async", fake_consult
+    )
+    tools._models_cache = None
+    result = await tools.agy_consult(
+        "Hi", str(tmp_path), None, model="Gemini 3.8 Flash (Low)"
+    )
+    assert result.output == "answer"
+    assert "Gemini 3.8 Flash (Low)" in seen["args"]
+
+
+async def test_list_models_header_only_does_not_poison_cache(monkeypatch):
+    import src.tools as tools
+
+    async def fake():
+        return _ok("Fetching available models...")
+
+    monkeypatch.setattr(tools.cli, "execute_antigravity_models_outcome_async", fake)
+    tools._models_cache = None
+    result = await tools.agy_list_models(None)
+    assert tools._models_cache is None
+    assert result.output == "Fetching available models..."
+
+
+@pytest.mark.skipif(
+    shutil.which("agy") is None
+    or os.environ.get("ANTIGRAVITY_BRIDGE_LIVE_TESTS") != "1",
+    reason="live test: set ANTIGRAVITY_BRIDGE_LIVE_TESTS=1 with agy installed",
+)
+async def test_live_agy_models_parse_and_validate():
+    """Opt-in contract test against the real agy: the output format must still
+    parse, and every listed model must validate."""
+    import src.tools as tools
+
+    tools._models_cache = None
+    names = await tools._fetch_model_names()
+    assert names, "agy models produced no parseable rows: format changed?"
+    for name in names:
+        await tools._validate_model(name)
+
 
 async def test_agy_list_models_delegates(tmp_path, monkeypatch):
     import src.tools as tools
 
     async def fake():
-        return _ok("Gemini 3.5 Flash\nClaude Sonnet 4.6")
+        return _ok(_MODELS_OUTPUT)
 
     monkeypatch.setattr(tools.cli, "execute_antigravity_models_outcome_async", fake)
     result = await tools.agy_list_models(None)
     assert isinstance(result, tools.AgyResult)
-    assert "Gemini" in result.output
+    expected_lines = [line for line in _MODELS_OUTPUT.splitlines() if "\t" in line]
+    assert result.output == "\n".join(expected_lines)
     # Listing also primes the completion cache as a side effect.
-    assert tools._models_cache is not None
-    assert "Gemini 3.5 Flash" in tools._models_cache
+    assert tools._models_cache == _MODEL_NAMES
 
 
 # ---------------------------------------------------------------------------
@@ -367,10 +532,61 @@ def test_tools_carry_annotations_and_titles():
     consult = by_name["agy_consult"]
     assert consult.title == "Consult Antigravity (agy)"
     assert consult.annotations is not None
-    assert consult.annotations.readOnlyHint is False
-    assert consult.annotations.openWorldHint is True
+    assert consult.annotations.read_only_hint is False
+    assert consult.annotations.open_world_hint is True
     models = by_name["agy_list_models"]
-    assert models.annotations.readOnlyHint is True
+    assert models.annotations.read_only_hint is True
+
+
+@pytest.mark.parametrize(
+    "name", ["agy_consult", "agy_consult_with_files", "agy_web_search"]
+)
+def test_tools_that_run_agy_are_not_read_only(name):
+    """Regression: agy_web_search advertised readOnlyHint=True although it runs
+    the same agent (with the same permission flags) as agy_consult, so a client
+    could auto-approve it."""
+    import src.tools as tools
+
+    tool = {t.name: t for t in tools.mcp._tool_manager.list_tools()}[name]
+    assert tool.annotations.read_only_hint is False
+    assert tool.annotations.open_world_hint is True
+
+
+class _BrokenCtx:
+    """A context whose client has gone away: every log call raises."""
+
+    async def info(self, message, **extra):
+        raise RuntimeError("client disconnected")
+
+    error = warning = debug = info
+
+
+async def test_client_disconnect_does_not_discard_a_successful_result(
+    tmp_path, monkeypatch
+):
+    """Regression: a failing ctx.info replaced a result agy had already produced."""
+    import src.tools as tools
+
+    async def fake(*a, **k):
+        return _ok("the answer")
+
+    monkeypatch.setattr(tools.cli, "execute_antigravity_simple_outcome_async", fake)
+    tools._models_cache = []
+    result = await tools.agy_consult("Hi", str(tmp_path), _BrokenCtx())
+    assert result.output == "the answer"
+
+
+async def test_client_disconnect_keeps_the_real_error(tmp_path, monkeypatch):
+    """Regression: the failing ctx.error masked the actual ToolError message."""
+    import src.tools as tools
+
+    async def fake(*a, **k):
+        return _err("Antigravity CLI Error: real failure")
+
+    monkeypatch.setattr(tools.cli, "execute_antigravity_simple_outcome_async", fake)
+    tools._models_cache = []
+    with pytest.raises(tools.ToolError, match="real failure"):
+        await tools.agy_consult("Hi", str(tmp_path), _BrokenCtx())
 
 
 def test_tool_schema_excludes_ctx_and_forbids_extras():
@@ -448,7 +664,10 @@ async def test_agy_consult_with_files_rejects_bad_mode(tmp_path, monkeypatch):
 def test_server_has_instructions():
     import src.tools as tools
 
-    assert tools.mcp.instructions and "agy_consult" in tools.mcp.instructions
+    assert tools.mcp.instructions
+    assert "agy_consult" in tools.mcp.instructions
+    assert "conversation_id" in tools.mcp.instructions
+    assert "usage" in tools.mcp.instructions
 
 
 # ---------------------------------------------------------------------------
@@ -527,7 +746,7 @@ async def test_fetch_model_names_caches(tmp_path, monkeypatch):
 
     async def fake_models():
         calls.append(1)
-        return _ok("Model A\nModel B")
+        return _ok("Fetching available models...\na\tModel A\nb\tModel B")
 
     monkeypatch.setattr(
         tools.cli, "execute_antigravity_models_outcome_async", fake_models
@@ -549,7 +768,7 @@ async def test_fetch_model_names_no_thundering_herd(tmp_path, monkeypatch):
     async def fake_models():
         calls.append(1)
         await asyncio.sleep(0.02)  # widen the race window
-        return _ok("Model A\nModel B")
+        return _ok("a\tModel A\nb\tModel B")
 
     monkeypatch.setattr(
         tools.cli, "execute_antigravity_models_outcome_async", fake_models
@@ -579,7 +798,7 @@ async def test_completion_suggests_models_for_model_arg(tmp_path, monkeypatch):
     import src.tools as tools
 
     async def fake_models():
-        return _ok("Model A\nModel B")
+        return _ok("a\tModel A\nb\tModel B")
 
     monkeypatch.setattr(
         tools.cli, "execute_antigravity_models_outcome_async", fake_models
@@ -673,15 +892,12 @@ def test_mcp_server_name():
 
 
 def test_mcp_server_advertises_app_version():
-    """The handshake must report the app version, not the mcp SDK version."""
+    """The server must explicitly set version to src.__version__, not leave it blank."""
     import src
     import src.tools as tools
 
-    advertised = tools.mcp._mcp_server.version
-    assert advertised == src.__version__
-    from importlib.metadata import version as pkg_version
-
-    assert advertised != pkg_version("mcp")
+    assert tools.mcp.version == src.__version__
+    assert tools.MCPServer("probe").version != src.__version__
 
 
 def test_mcp_handshake_advertises_app_version():
@@ -696,12 +912,14 @@ def test_mcp_handshake_advertises_app_version():
         '"params":{"protocolVersion":"2024-11-05","capabilities":{},'
         '"clientInfo":{"name":"t","version":"1"}}}\n'
     )
+    # Generous timeout: a cold interpreter plus the mcp import can take several
+    # seconds on a loaded CI runner; it only guards against a hung server.
     proc = subprocess.run(
-        ["python3", "-m", "src"],
+        [sys.executable, "-m", "src"],
         input=req,
         text=True,
         capture_output=True,
-        timeout=8,
+        timeout=60,
         cwd=str(repo_root),
     )
     assert proc.returncode == 0, f"server exited {proc.returncode}: {proc.stderr}"
@@ -788,3 +1006,32 @@ def test_main_shutdown_handler_exits_cleanly(monkeypatch):
     with pytest.raises(SystemExit) as exc_info:
         captured[tools.signal.SIGTERM](15, None)
     assert exc_info.value.code == 0
+
+
+async def test_agy_consult_rejects_bad_effort_and_agy_mode(tmp_path):
+    import src.tools as tools
+
+    with pytest.raises(tools.ToolError, match="Unsupported effort"):
+        await tools.agy_consult("Hi", str(tmp_path), None, effort="extreme")
+
+    with pytest.raises(tools.ToolError, match="Unsupported agy_mode"):
+        await tools.agy_consult("Hi", str(tmp_path), None, agy_mode="yolo")
+
+
+async def test_agy_consult_propagates_conversation_id_and_usage(tmp_path, monkeypatch):
+    import src.tools as tools
+
+    async def fake(*args, **kwargs):
+        return tools.cli.AgyOutcome(
+            success=True,
+            output="done",
+            model="Gemini 4 Hydrogen (Low)",
+            duration_ms=12.5,
+            conversation_id="conv-xyz",
+            usage={"total_tokens": 42},
+        )
+
+    monkeypatch.setattr(tools.cli, "execute_antigravity_simple_outcome_async", fake)
+    res = await tools.agy_consult("Hi", str(tmp_path), None)
+    assert res.conversation_id == "conv-xyz"
+    assert res.usage == {"total_tokens": 42}

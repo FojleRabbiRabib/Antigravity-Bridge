@@ -4,8 +4,8 @@
 
 | Version   | Supported          |
 | --------- | ------------------ |
-| 1.2.x     | :white_check_mark: |
-| < 1.2     | :x: (best effort)  |
+| 2.0.x     | :white_check_mark: |
+| < 2.0     | :x: (best effort)  |
 
 Only the latest released line receives security fixes.
 
@@ -93,11 +93,11 @@ This server runs **no network code of its own** — every request is a local
 | Path containment | `security.resolve_within_root` (symlink-aware) | Rejects escapes from the working directory in `inline` and `at_command` modes |
 | Directory allowlist | `ANTIGRAVITY_BRIDGE_ALLOWED_DIRS` | Optionally locks queries to specific roots (empty = unrestricted, by design, for full-project investigation) |
 | Query validation | `security.validate_query` | Length cap + control-character rejection before any subprocess call |
-| Model validation | `tools._validate_model` | Rejects unknown `model` values against `agy models`; degrades gracefully if the list is unavailable |
+| Model validation | `tools._validate_model` | Accepts exact slugs and display names from `agy models`; degrades gracefully if the list is unavailable |
 | Strict argument checking | `ArgModelBase(extra="forbid")` | Tool schemas carry `additionalProperties: false`; unknown params raise `ToolError` server-side |
 | Binary guards | `security.is_text_file` | Inline mode skips NUL-byte-detected binaries rather than dumping them |
 | Attachment caps | `files.prepare_*` | File-count, per-file, and total-byte limits on inline payloads; count cap on `@`-command |
-| Permission skip opt-in | `ANTIGRAVITY_BRIDGE_SKIP_PERMISSIONS` | `--dangerously-skip-permissions` is **off** by default |
+| Permission skip default | `ANTIGRAVITY_BRIDGE_SKIP_PERMISSIONS` | `--dangerously-skip-permissions` defaults to `true` so print-mode consults run; set `false` + `ALLOWED_DIRS` to lock down |
 | Subprocess safety | `cli._run_agy_*` | No shell, bounded timeouts, process-group teardown (no orphans), retry on transient errors only |
 | Stateless | (whole server) | No session state, no persistence, no caches of secrets |
 

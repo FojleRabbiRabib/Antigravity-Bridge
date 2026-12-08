@@ -12,17 +12,18 @@ and ``@mcp.completion``.
 
 import asyncio
 import json
+import re
 import signal
 import sys
 from typing import Any
 
-from mcp.server.fastmcp import Context, FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
-from mcp.server.fastmcp.utilities.func_metadata import ArgModelBase
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.utilities.func_metadata import ArgModelBase
 from mcp.types import Completion, ToolAnnotations
 from pydantic import BaseModel, Field
 
-from . import __version__, cli, config, observability, security
+from . import __version__, cli, command, config, observability, security
 
 # NOTE: deliberately *no* ``from __future__ import annotations`` here. With
 # postponed (string) annotations, FastMCP's ``Tool.from_function`` introspects
@@ -43,9 +44,9 @@ from . import __version__, cli, config, observability, security
 # ``@mcp.tool`` registration, which snapshots the model config.
 ArgModelBase.model_config["extra"] = "forbid"
 
-# FastMCP's ``Context`` is generic over (ServerSessionT, LifespanContextT,
-# RequestT); we don't specialise them, so bind each to Any for strict typing.
-_Ctx = Context[Any, Any, Any]
+# MCPServer's ``Context`` is generic over (LifespanContextT, RequestT);
+# we don't specialise them, so bind each to Any for strict typing.
+_Ctx = Context[Any, Any]
 
 # Surface usage guidance to MCP clients (shown by clients that render it).
 # Written to be *discoverable*: it states the value (a second, independent AI
@@ -62,23 +63,25 @@ _INSTRUCTIONS = (
     "specific files in the workspace (code review, multi-file comparison).\n"
     "- `agy_web_search`: get live, current information from the web with "
     "sources — recent events, latest docs/APIs, version-specific details.\n"
-    "- `agy_list_models`: see which models are selectable; pass the name via "
-    "`model`.\n"
-    "Reach for these whenever a different model's perspective, an independent "
-    "verification, or up-to-date web info would improve the answer. Calls are "
-    "stateless on this side; pass `conversation_id`/`continue_last` to resume "
-    "an agy-held conversation. Each tool returns a structured `AgyResult` "
-    "(`output`, `model`, `warnings`, `duration_ms`) and raises an error on "
-    "failure. Read `config://settings` for the live configuration."
+    "- `agy_list_models`: see which models are selectable (`<slug>\\t<name>`); "
+    "pass either the slug or display name via `model`.\n"
+    "Optional controls: `effort` (`low|medium|high|xhigh|max`; pass a slug or "
+    "default model because `agy` rejects `--effort` on tiered display names), "
+    "`agy_mode` (`accept-edits|auto|plan`), `agent`, `json_schema`, and "
+    "`disable_slash_commands`. Calls are stateless on this side; pass "
+    "`conversation_id` or `continue_last` to resume an agy-held conversation. "
+    "Each tool returns a structured `AgyResult` (`output`, `model`, "
+    "`conversation_id`, `usage`, `warnings`, `duration_ms`) and raises an error "
+    "on failure. Read `config://settings` for the live configuration."
 )
 
-mcp = FastMCP("antigravity-bridge", instructions=_INSTRUCTIONS)
-# FastMCP's constructor does not accept a version kwarg (it is not part of
-# ``Settings``), and without one the handshake falls back to the installed
-# ``mcp`` SDK version. Set the underlying server's public ``version`` attribute
-# to src.__version__ (the single source of truth) so ``initialize`` advertises
-# the bridge's own version.
-mcp._mcp_server.version = __version__
+mcp = MCPServer(
+    "antigravity-bridge",
+    title="Antigravity Bridge",
+    description="Bridge MCP clients to the Antigravity (agy) CLI.",
+    instructions=_INSTRUCTIONS,
+    version=__version__,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -97,6 +100,8 @@ class AgyResult(BaseModel):
     success: bool
     output: str
     model: str = ""
+    conversation_id: str = ""
+    usage: dict[str, int] | None = None
     warnings: list[str] = Field(default_factory=list)
     duration_ms: float | None = None
 
@@ -106,13 +111,39 @@ class AgyResult(BaseModel):
 # ---------------------------------------------------------------------------
 
 # Best-effort cache of ``agy models`` output so completion/validation do not
-# spawn a subprocess on every request. Refreshed only on process start.
+# spawn a subprocess on every request. Refreshed only on process start or via
+# ``agy_list_models``.
 _models_cache: list[str] | None = None
+_model_slugs_cache: dict[str, str] = {}
 
 # Serializes the cold-start fetch so concurrent first requests (e.g. a client
 # firing several tools at once on startup) do not stampede ``agy models`` —
 # mirrors the ``_health_lock`` guard on the version probe in ``cli.py``.
 _models_lock = asyncio.Lock()
+
+
+# A model row: an identifier-like slug, a tab, then the display name.
+_MODEL_ROW = re.compile(r"^([A-Za-z0-9][\w.\-]*)\t\s*(\S.*)$")
+
+
+def _parse_model_entries(text: str) -> list[tuple[str, str]]:
+    """Extract ``(slug, display_name)`` pairs from ``agy models`` output."""
+    entries: list[tuple[str, str]] = []
+    for line in text.splitlines():
+        match = _MODEL_ROW.match(line.rstrip())
+        if match:
+            entries.append((match.group(1).strip(), match.group(2).strip()))
+    return entries
+
+
+def _parse_models(text: str) -> list[str]:
+    """Extract display names from ``agy models`` output.
+
+    Each model row is ``<slug><TAB><Display Name>``. Anything else (the
+    ``Fetching available models...`` header, error banners, even ones that
+    contain a tab) is ignored.
+    """
+    return [name for _, name in _parse_model_entries(text)]
 
 
 async def _fetch_model_names() -> list[str]:
@@ -139,11 +170,15 @@ async def _fetch_model_names() -> list[str]:
         # names.
         if not outcome.success:
             return []
-        stripped = outcome.output.strip()
-        # Don't parse error messages or empty output as model names.
-        if not stripped or stripped.lower().startswith("error:"):
+        # Error banners and empty output contain no tab-separated rows, so they
+        # parse to [] and validation is skipped instead of rejecting every model.
+        entries = _parse_model_entries(outcome.output)
+        if not entries:
             return []
-        names = [line.strip() for line in stripped.splitlines() if line.strip()]
+        _model_slugs_cache.clear()
+        for slug, name in entries:
+            _model_slugs_cache[slug] = name
+        names = [name for _, name in entries]
         _models_cache = names
         return names
 
@@ -156,23 +191,55 @@ def _validate_query(query: str) -> None:
         raise ToolError(f"Invalid query: {exc}") from exc
 
 
+def _validate_effort(effort: str) -> str:
+    """Normalize and validate ``effort`` against ``agy --effort`` values."""
+    if not effort:
+        return ""
+    norm = effort.strip().lower()
+    if norm not in command.VALID_EFFORTS:
+        allowed = ", ".join(sorted(command.VALID_EFFORTS))
+        raise ToolError(f"Unsupported effort '{effort}'. Use one of: {allowed}.")
+    return norm
+
+
+def _validate_agy_mode(agy_mode: str) -> str:
+    """Normalize and validate ``agy_mode`` against ``agy --mode`` values."""
+    if not agy_mode:
+        return ""
+    norm = agy_mode.strip().lower()
+    if norm not in command.VALID_AGY_MODES:
+        allowed = ", ".join(sorted(command.VALID_AGY_MODES))
+        raise ToolError(f"Unsupported agy_mode '{agy_mode}'. Use one of: {allowed}.")
+    return norm
+
+
 async def _validate_model(model: str) -> None:
-    """Validate that the model name is supported, raising ToolError if not."""
+    """Validate that the model name or slug is supported, raising ToolError if not."""
     if not model:
         return
     supported = await _fetch_model_names()
     if not supported:
         return
-    if model not in supported:
+    if model not in supported and model not in _model_slugs_cache:
         supported_str = ", ".join(f"'{m}'" for m in supported)
         raise ToolError(
-            f"Model '{model}' is not supported. The `model` parameter must be "
-            f"the exact, full model name (including any qualifier such as "
-            f"'(Thinking)' or '(Medium)') as returned by the `agy_list_models` "
-            f"tool — short IDs or slugs (e.g. 'sonnet', 'claude-sonnet-4-6') "
-            f"are rejected. Call `agy_list_models` to see the current list. "
-            f"Supported models: {supported_str}"
+            f"Model '{model}' is not supported. Pass an exact model name or "
+            f"slug as returned by `agy_list_models`. Supported models: {supported_str}"
         )
+
+
+async def _report_progress(
+    ctx: _Ctx | None, progress: float, total: float, message: str
+) -> None:
+    """Best-effort MCP progress notification."""
+    if ctx is None:
+        return
+    reporter = getattr(ctx, "report_progress", None)
+    if reporter is not None:
+        try:
+            await reporter(progress, total, message)
+        except Exception:
+            observability.get_logger().debug("client progress notification failed")
 
 
 async def _notify(ctx: _Ctx | None, level: str, message: str) -> None:
@@ -181,7 +248,10 @@ async def _notify(ctx: _Ctx | None, level: str, message: str) -> None:
     if ctx is not None:
         handler = getattr(ctx, level, None)
         if handler is not None:
-            await handler(message)
+            try:
+                await handler(message)
+            except Exception:  # a gone client must never change the tool result
+                observability.get_logger().debug("client log notification failed")
 
 
 # ---------------------------------------------------------------------------
@@ -193,7 +263,7 @@ async def _notify(ctx: _Ctx | None, level: str, message: str) -> None:
     name="agy_consult",
     title="Consult Antigravity (agy)",
     description="Get a second opinion or independent answer from a different AI model (via the Antigravity CLI). Use to cross-check a hard answer, get a fresh perspective, or delegate a sub-question. Pass `model` to pick a specific model (see `agy_list_models`).",
-    annotations=ToolAnnotations(readOnlyHint=False, openWorldHint=True),
+    annotations=ToolAnnotations(read_only_hint=False, open_world_hint=True),
     structured_output=True,
 )
 async def agy_consult(
@@ -205,6 +275,11 @@ async def agy_consult(
     add_dirs: list[str] | None = None,
     conversation_id: str = "",
     continue_last: bool = False,
+    effort: str = "",
+    agy_mode: str = "",
+    agent: str = "",
+    json_schema: str = "",
+    disable_slash_commands: bool | None = None,
 ) -> AgyResult:
     """Send a query directly to the Antigravity CLI.
 
@@ -213,23 +288,33 @@ async def agy_consult(
         directory: Working directory used for command execution.
         ctx: MCP request context (injected; used for client logging).
         timeout_seconds: Optional per-call timeout override in seconds.
-        model: Optional model override (e.g. ``"Claude Opus 4.6 (Thinking)"``).
+        model: Optional model override (slug or display name).
         add_dirs: Extra directories to attach to the workspace.
         conversation_id: Resume a specific conversation by ID (stateless on our
             side; ``agy`` holds the conversation).
         continue_last: If True, continue the most recent conversation.
+        effort: Reasoning effort (``low``, ``medium``, ``high``, ``xhigh``, ``max``).
+            Use a slug or default model; ``agy`` rejects ``--effort`` on tiered
+            display names (e.g. ``Gemini 4 Hydrogen (Low)``).
+        agy_mode: Agent execution mode (``accept-edits``, ``auto``, ``plan``).
+        agent: Named agent for the CLI session.
+        json_schema: Optional JSON schema string or path to enforce output.
+        disable_slash_commands: Disable slash command/skill expansion.
 
     Returns:
         An :class:`AgyResult` with the response text. Raises an MCP error on
         failure.
     """
     _validate_query(query)
+    norm_effort = _validate_effort(effort)
+    norm_agy_mode = _validate_agy_mode(agy_mode)
     target_model = model or config.load_settings().model
     await _validate_model(target_model)
     used_model = target_model or "default"
     await _notify(
         ctx, "info", f"agy_consult: query ({len(query)} chars), model={used_model}"
     )
+    await _report_progress(ctx, 0, 1, "Running agy_consult")
     outcome = await cli.execute_antigravity_simple_outcome_async(
         query,
         directory,
@@ -238,15 +323,23 @@ async def agy_consult(
         tuple(add_dirs or ()),
         conversation_id,
         continue_last,
+        norm_effort,
+        norm_agy_mode,
+        agent,
+        json_schema,
+        disable_slash_commands,
     )
     if not outcome.success:
         await _notify(ctx, "error", f"agy_consult failed: {outcome.output}")
         raise ToolError(outcome.output)
+    await _report_progress(ctx, 1, 1, "Completed agy_consult")
     await _notify(ctx, "info", f"agy_consult: done in {outcome.duration_ms} ms")
     return AgyResult(
         success=True,
         output=outcome.output,
         model=outcome.model,
+        conversation_id=outcome.conversation_id,
+        usage=outcome.usage,
         warnings=outcome.warnings,
         duration_ms=outcome.duration_ms,
     )
@@ -256,7 +349,7 @@ async def agy_consult(
     name="agy_consult_with_files",
     title="Consult Antigravity with files",
     description="Get an answer from a different AI model with file attachments (via the Antigravity CLI). Use to have another model review, analyze, or compare specific workspace files — e.g. a code review or multi-file comparison. `mode='inline'` inlines snippets; `mode='at_command'` passes file paths.",
-    annotations=ToolAnnotations(readOnlyHint=False, openWorldHint=True),
+    annotations=ToolAnnotations(read_only_hint=False, open_world_hint=True),
     structured_output=True,
 )
 async def agy_consult_with_files(
@@ -270,6 +363,11 @@ async def agy_consult_with_files(
     add_dirs: list[str] | None = None,
     conversation_id: str = "",
     continue_last: bool = False,
+    effort: str = "",
+    agy_mode: str = "",
+    agent: str = "",
+    json_schema: str = "",
+    disable_slash_commands: bool | None = None,
 ) -> AgyResult:
     """Send a query to the Antigravity CLI with file context.
 
@@ -281,10 +379,17 @@ async def agy_consult_with_files(
         timeout_seconds: Optional per-call timeout override in seconds.
         mode: ``"inline"`` streams truncated snippets; ``"at_command"`` emits
             ``@path`` directives so Antigravity CLI resolves files itself.
-        model: Optional model override.
+        model: Optional model override (slug or display name).
         add_dirs: Extra directories to attach to the workspace.
         conversation_id: Resume a specific conversation by ID.
         continue_last: If True, continue the most recent conversation.
+        effort: Reasoning effort (``low``, ``medium``, ``high``, ``xhigh``, ``max``).
+            Use a slug or default model; ``agy`` rejects ``--effort`` on tiered
+            display names (e.g. ``Gemini 4 Hydrogen (Low)``).
+        agy_mode: Agent execution mode (``accept-edits``, ``auto``, ``plan``).
+        agent: Named agent for the CLI session.
+        json_schema: Optional JSON schema string or path to enforce output.
+        disable_slash_commands: Disable slash command/skill expansion.
 
     Returns:
         An :class:`AgyResult`. Raises an MCP error on failure.
@@ -296,6 +401,8 @@ async def agy_consult_with_files(
             f"Unsupported files mode '{mode}'. Use 'inline' or 'at_command'."
         )
     _validate_query(query)
+    norm_effort = _validate_effort(effort)
+    norm_agy_mode = _validate_agy_mode(agy_mode)
     target_model = model or config.load_settings().model
     await _validate_model(target_model)
     await _notify(
@@ -303,6 +410,7 @@ async def agy_consult_with_files(
         "info",
         f"agy_consult_with_files: {len(files)} file(s), mode={mode}",
     )
+    await _report_progress(ctx, 0, 1, "Running agy_consult_with_files")
     outcome = await cli.execute_antigravity_with_files_outcome_async(
         query,
         directory,
@@ -313,10 +421,16 @@ async def agy_consult_with_files(
         tuple(add_dirs or ()),
         conversation_id,
         continue_last,
+        norm_effort,
+        norm_agy_mode,
+        agent,
+        json_schema,
+        disable_slash_commands,
     )
     if not outcome.success:
         await _notify(ctx, "error", f"agy_consult_with_files failed: {outcome.output}")
         raise ToolError(outcome.output)
+    await _report_progress(ctx, 1, 1, "Completed agy_consult_with_files")
     await _notify(
         ctx, "info", f"agy_consult_with_files: done in {outcome.duration_ms} ms"
     )
@@ -324,6 +438,8 @@ async def agy_consult_with_files(
         success=True,
         output=outcome.output,
         model=outcome.model,
+        conversation_id=outcome.conversation_id,
+        usage=outcome.usage,
         warnings=outcome.warnings,
         duration_ms=outcome.duration_ms,
     )
@@ -333,7 +449,7 @@ async def agy_consult_with_files(
     name="agy_web_search",
     title="Antigravity web search",
     description="Look up fresh, current information from the live web via a different AI model with search (Antigravity CLI). Use for recent events, latest docs/APIs, or version-specific details your own knowledge may lack; returns answers with sources.",
-    annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True),
+    annotations=ToolAnnotations(read_only_hint=False, open_world_hint=True),
     structured_output=True,
 )
 async def agy_web_search(
@@ -345,6 +461,11 @@ async def agy_web_search(
     add_dirs: list[str] | None = None,
     conversation_id: str = "",
     continue_last: bool = False,
+    effort: str = "",
+    agy_mode: str = "",
+    agent: str = "",
+    json_schema: str = "",
+    disable_slash_commands: bool | None = None,
 ) -> AgyResult:
     """Ask Antigravity queries with web search context.
 
@@ -356,10 +477,17 @@ async def agy_web_search(
         ctx: MCP request context (injected).
         directory: Working directory for command execution.
         timeout_seconds: Optional per-call timeout override in seconds.
-        model: Optional model override.
+        model: Optional model override (slug or display name).
         add_dirs: Extra directories to attach to the workspace.
         conversation_id: Resume a specific conversation by ID.
         continue_last: If True, continue the most recent conversation.
+        effort: Reasoning effort (``low``, ``medium``, ``high``, ``xhigh``, ``max``).
+            Use a slug or default model; ``agy`` rejects ``--effort`` on tiered
+            display names (e.g. ``Gemini 4 Hydrogen (Low)``).
+        agy_mode: Agent execution mode (``accept-edits``, ``auto``, ``plan``).
+        agent: Named agent for the CLI session.
+        json_schema: Optional JSON schema string or path to enforce output.
+        disable_slash_commands: Disable slash command/skill expansion.
 
     Returns:
         An :class:`AgyResult` with the response (and any web sources).
@@ -368,9 +496,12 @@ async def agy_web_search(
     # Validate the prompt actually forwarded to the CLI (the bridge-internal
     # prefix counts toward the limit), not just the raw user query.
     _validate_query(search_prompt)
+    norm_effort = _validate_effort(effort)
+    norm_agy_mode = _validate_agy_mode(agy_mode)
     target_model = model or config.load_settings().model
     await _validate_model(target_model)
     await _notify(ctx, "info", f"agy_web_search: query ({len(query)} chars)")
+    await _report_progress(ctx, 0, 1, "Running agy_web_search")
     outcome = await cli.execute_antigravity_simple_outcome_async(
         search_prompt,
         directory,
@@ -379,15 +510,23 @@ async def agy_web_search(
         tuple(add_dirs or ()),
         conversation_id,
         continue_last,
+        norm_effort,
+        norm_agy_mode,
+        agent,
+        json_schema,
+        disable_slash_commands,
     )
     if not outcome.success:
         await _notify(ctx, "error", f"agy_web_search failed: {outcome.output}")
         raise ToolError(outcome.output)
+    await _report_progress(ctx, 1, 1, "Completed agy_web_search")
     await _notify(ctx, "info", f"agy_web_search: done in {outcome.duration_ms} ms")
     return AgyResult(
         success=True,
         output=outcome.output,
         model=outcome.model,
+        conversation_id=outcome.conversation_id,
+        usage=outcome.usage,
         warnings=outcome.warnings,
         duration_ms=outcome.duration_ms,
     )
@@ -396,8 +535,8 @@ async def agy_web_search(
 @mcp.tool(
     name="agy_list_models",
     title="List Antigravity models",
-    description="List the AI models available to consult (e.g. Gemini, Claude, GPT variants). Call this first to discover valid `model` values for `agy_consult`, `agy_consult_with_files`, and `agy_web_search`.",
-    annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=False),
+    description="List the AI models available to consult as `<slug>\\t<Display Name>` lines. Call this first to discover valid `model` values (either slug or display name) for `agy_consult`, `agy_consult_with_files`, and `agy_web_search`.",
+    annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
     structured_output=True,
 )
 async def agy_list_models(ctx: _Ctx) -> AgyResult:
@@ -407,22 +546,28 @@ async def agy_list_models(ctx: _Ctx) -> AgyResult:
         ctx: MCP request context (injected).
 
     Returns:
-        An :class:`AgyResult` whose ``output`` is the raw ``agy models`` text.
+        An :class:`AgyResult` whose ``output`` lists one ``<slug>\\t<Display Name>``
+        entry per line (either column is accepted by the ``model`` parameter).
     """
     await _notify(ctx, "info", "agy_list_models: enumerating models")
     outcome = await cli.execute_antigravity_models_outcome_async()
     if not outcome.success:
         await _notify(ctx, "error", f"agy_list_models failed: {outcome.output}")
         raise ToolError(outcome.output)
-    # Populate the shared cache as a side effect of a direct listing.
-    global _models_cache
-    _models_cache = [
-        line.strip() for line in outcome.output.splitlines() if line.strip()
-    ]
-    await _notify(ctx, "info", f"agy_list_models: {len(_models_cache)} model(s)")
+    entries = _parse_model_entries(outcome.output)
+    names = [name for _, name in entries]
+    if entries:
+        # Populate the shared cache as a side effect of a direct listing.
+        global _models_cache
+        _model_slugs_cache.clear()
+        for slug, name in entries:
+            _model_slugs_cache[slug] = name
+        _models_cache = names
+    await _notify(ctx, "info", f"agy_list_models: {len(names)} model(s)")
+    formatted = "\n".join(f"{slug}\t{name}" for slug, name in entries)
     return AgyResult(
         success=True,
-        output=outcome.output,
+        output=formatted if entries else outcome.output,
         duration_ms=outcome.duration_ms,
     )
 
@@ -445,6 +590,7 @@ def _humanize_bytes(n: int) -> str:
     name="settings",
     title="Bridge configuration",
     description="Live Antigravity Bridge settings and version (no secrets).",
+    mime_type="application/json",
 )
 def settings_resource() -> str:
     """Return the effective, non-secret configuration plus the package version.
@@ -460,6 +606,10 @@ def settings_resource() -> str:
         "default_timeout": s.default_timeout,
         "default_timeout_human": f"{s.default_timeout} s",
         "model": s.model,
+        "effort": s.effort,
+        "agy_mode": s.agy_mode,
+        "agent": s.agent,
+        "disable_slash_commands": s.disable_slash_commands,
         "skip_permissions": s.skip_permissions,
         "sandbox": s.sandbox,
         "health_check": s.health_check,
@@ -560,16 +710,19 @@ def main() -> None:
     """Entry point for the MCP server.
 
     Configures structured logging, validates configuration (fail-fast), installs
-    graceful-shutdown signal handlers, then runs the FastMCP server.
+    graceful-shutdown signal handlers, then runs the MCP server.
     """
     observability.setup_logging(config.LOG_LEVEL, config.LOG_FORMAT)
     logger = observability.get_logger()
 
     try:
-        config.validate_config()
+        settings = config.validate_config()
     except config.ConfigError as exc:
         logger.error("configuration invalid: %s", exc, extra={"event": "config_error"})
         sys.exit(1)
+
+    if settings is not None:
+        observability.setup_logging(settings.log_level, settings.log_format)
 
     def _shutdown(signum: int, frame: object) -> None:
         logger.info(

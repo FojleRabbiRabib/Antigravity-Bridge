@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Project Structure & Module Organization
-The package lives under `src/`, with `tools.py` defining the FastMCP tools and `__main__.py` exposing the module entry point. `config.py` holds all constants and environment variable reading. `cli.py` handles subprocess calls to `agy`. `files.py` manages file attachment preprocessing. Project metadata and the `antigravity-bridge` console script are declared in `pyproject.toml`.
+The package lives under `src/`, with `tools.py` defining the `MCPServer` tools and `__main__.py` exposing the module entry point. `config.py` holds all constants and environment variable reading. `cli.py` handles subprocess calls to `agy`. `files.py` manages file attachment preprocessing. Project metadata and the `antigravity-bridge` console script are declared in `pyproject.toml`.
 
 ## Build, Test, and Development Commands
 - `pip install -e .` — install in editable mode for local development.

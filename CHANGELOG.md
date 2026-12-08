@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-08
+
+### Changed (Breaking)
+- **Migrated to MCP Python SDK v2 (`mcp>=2.0.0,<3`) and Python 3.11+.** Replaced `FastMCP` (`mcp.server.fastmcp`) with `MCPServer` (`mcp.server.mcpserver`), updated `ToolAnnotations` to snake_case fields (`read_only_hint`/`open_world_hint`), and passed `version`/`title`/`description` directly to `MCPServer`.
+- **`agy` print mode now uses `--output-format json` by default.** Responses are parsed from `agy`'s structured JSON envelope (`conversation_id`, `status`, `response`, `usage`) with plain-text fallback.
+
+### Added
+- **`conversation_id` and `usage` on `AgyResult` and `AgyOutcome`**, making multi-turn conversation resumption and token accounting visible to MCP clients.
+- **New `agy 1.5.26` options on `agy_consult`, `agy_consult_with_files`, and `agy_web_search`** (plus `ANTIGRAVITY_BRIDGE_*` env defaults in `config.py`, `Settings`, and `config://settings`):
+  - `effort` / `ANTIGRAVITY_BRIDGE_EFFORT` (`low`, `medium`, `high`, `xhigh`, `max`)
+  - `agy_mode` / `ANTIGRAVITY_BRIDGE_AGY_MODE` (`accept-edits`, `auto`, `plan`)
+  - `agent` / `ANTIGRAVITY_BRIDGE_AGENT`
+  - `json_schema` (structured output schema string or file path)
+  - `disable_slash_commands` / `ANTIGRAVITY_BRIDGE_DISABLE_SLASH_COMMANDS`
+- **Model slug support.** `_parse_model_entries` and `_validate_model` now accept both model slugs (e.g. `gemini-4-hydrogen-low`) and display names (e.g. `Gemini 4 Hydrogen (Low)`), and `agy_list_models` returns `<slug>\t<Display Name>` lines.
+- **MCP progress notifications** (`ctx.report_progress`) during tool execution.
+- **`.github/dependabot.yml`** for weekly `pip` and `github-actions` updates; SHA-pinned all GitHub Actions and gated `release.yml` PyPI publishing on green `lint-type` and `test` jobs.
+
+### Fixed
+- Includes all fixes from `1.2.2` below (now folded into `2.0.0`), plus `main()` re-configuring logging from validated `Settings` and `prepare_at_command_prompt` warning paths matching `prepare_inline_payload`.
+
+## [1.2.2] - 2026-11-20
+
+### Fixed
+- **Fresh installs crashed.** `mcp>=1.0.0` let pip/uvx resolve `mcp 2.x`, which has no `mcp.server.fastmcp`, so `antigravity-bridge` failed at import. The dependency is now `mcp>=1.22.0,<2`. The floor was measured: 1.22.0 passes the full suite with current pydantic, while 1.10.0 fails at import (`eval_type_backport`).
+- **Every explicit `model=` was rejected.** `agy models` prints a header line and `<slug><TAB><Display Name>` rows, but the bridge cached whole lines, so no valid model name ever matched. Model names are now parsed from the display-name column and the header is ignored; `agy_list_models` returns one display name per line and no longer caches junk. Covered by a real-output regression fixture, edge-case tests and an opt-in live contract test (`ANTIGRAVITY_BRIDGE_LIVE_TESTS=1`).
+- **Timeouts were retried.** A timed-out call matched the transient markers and was re-run up to `MAX_RETRIES` times (3 spawns for one timeout, up to about 30 minutes at the default 600s), repeating side effects of an agent that may already have edited files. agy's own `--print-timeout` failure (exit 3, `"retryable":false`) was retried the same way. Timeouts are never retried now, and an explicit `"retryable":false` from agy is honoured.
+- **Wrong retry triggers.** Transient detection matched substrings (`eof` in "thereof", `reset` in "preset", `retry` in the no-output message itself). It now matches network words only (`connection`, `network`, `EOF`, `reset`, `unavailable`, `ECONNRESET`/`ECONNREFUSED`/`ECONNABORTED`, `socket hang up`), honours agy's `"retryable"` flag in both directions, and retries the empty-output drop explicitly. Timeouts of any kind, including connect and handshake timeouts, are not retried.
+- **Resumed conversations are not retried.** With `conversation_id` or `continue_last`, a retry could append a duplicate user turn to the conversation agy already holds.
+- **Orphaned processes after a timeout.** The default pipe path killed only the `agy` leader, so tools it had started (shells, servers) kept running. `agy` now runs in its own session and the whole process group is killed on timeout, cancellation or any early exit, even when the leader has already exited.
+- **Large prompts failed with "Argument list too long".** The prompt travels as one command-line argument (128 KiB on Linux). The size is now checked in UTF-8 bytes before spawning and returns a clear error that suggests `mode="at_command"`.
+- **NUL bytes and lone surrogates crashed the spawn.** A NUL after the 2 KB binary sniff window, or a lone surrogate in an argument, raised an uncaught `ValueError`. NULs are stripped from inlined file content and any remaining invalid argument returns a clean error.
+- **`add_dirs` were validated against the wrong directory.** Relative entries were checked against the server's working directory while `agy` resolves them against `directory`. They now resolve against `directory`, and `agy` receives the absolute, checked path.
+- **A disconnected client could discard a result.** A failing MCP log notification (`ctx.info`/`ctx.error`) replaced a result `agy` had already produced, or masked the real error. Notification failures are now ignored.
+- **`agy_web_search` advertised `readOnlyHint=true`.** It runs the same agent with the same permission flags as `agy_consult`, so clients could auto-approve it. It now reports `readOnlyHint=false`.
+- **`ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE` accepted `nan` and `inf`.** Non-finite values are rejected (fallback to the default for the import-time constant, `ConfigError` in `load_settings`).
+- **Text logs hid call metrics.** The default text format printed a bare `agy.call`; duration, success, model and request id are now part of the message, with values escaped so a crafted `model` cannot forge log lines. In JSON output the `message` field carries the same text; the structured keys and `event` are unchanged.
+- **`agy models` no longer receives `--dangerously-skip-permissions`;** a listing runs no tools.
+- **Build floor.** `setuptools>=77` is required for the SPDX `license` string; the redundant `wheel` build requirement is dropped.
+
+### Added
+- `py.typed` marker so type checkers use the bridge's annotations.
+- CI jobs that install the built wheel outside the repo and complete an MCP `initialize` handshake, and one that runs the suite against the lowest supported `mcp`.
+- PyPI metadata: sharper summary, keywords, `Typing :: Typed`/`Environment`/`Framework` classifiers, Changelog and Security project URLs, `license-files`.
+
+### Changed
+- Removed dead `package-data` globs; the topic classifier now reads `Software Development`.
+- Workflows use Node 24 actions (`checkout@v7`, `setup-python@v7`, `action-gh-release@v3`), pip caching, read-only token permissions and cancel superseded CI runs.
+
 ## [1.2.1] - 2026-06-20
 
 ### Changed
@@ -190,6 +239,10 @@ src/
 - **Issues**: [https://github.com/FojleRabbiRabib/Antigravity-Bridge/issues](https://github.com/FojleRabbiRabib/Antigravity-Bridge/issues)
 - **MCP Protocol**: [https://modelcontextprotocol.io/](https://modelcontextprotocol.io/)
 
+[Unreleased]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/compare/v1.2.1...v2.0.0
+[1.2.1]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/compare/v1.2.0...v1.2.1
+[1.2.0]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/releases/tag/v1.1.1
 [1.1.0]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/releases/tag/v1.1.0
 [1.0.2]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/releases/tag/v1.0.2

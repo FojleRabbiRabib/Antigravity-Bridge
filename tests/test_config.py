@@ -269,3 +269,57 @@ def test_module_constants_fallback_on_bad_backoff(monkeypatch):
     monkeypatch.setenv("ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE", "xyz")
     importlib.reload(cfg)
     assert cfg.RETRY_BACKOFF_BASE == 0.5
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf", "-1", "abc", ""])
+def test_load_settings_rejects_bad_backoff(monkeypatch, bad):
+    """Regression: nan and inf passed the ``< 0`` check and would make
+    ``asyncio.sleep`` misbehave."""
+    import src.config as cfg
+
+    monkeypatch.setenv("ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE", bad)
+    with pytest.raises(cfg.ConfigError):
+        cfg.load_settings()
+
+
+@pytest.mark.parametrize("good", ["0", "0.5", "2", "30.25"])
+def test_load_settings_accepts_finite_backoff(monkeypatch, good):
+    import src.config as cfg
+
+    monkeypatch.setenv("ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE", good)
+    assert cfg.load_settings().retry_backoff_base == float(good)
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf"])
+def test_env_float_falls_back_on_non_finite(monkeypatch, bad):
+    import src.config as cfg
+
+    monkeypatch.setenv("ANTIGRAVITY_BRIDGE_TEST_FLOAT", bad)
+    assert cfg._env_float("ANTIGRAVITY_BRIDGE_TEST_FLOAT", 0.5) == 0.5
+
+
+def test_load_settings_new_agy_flags(monkeypatch):
+    import src.config as cfg
+
+    monkeypatch.setenv("ANTIGRAVITY_BRIDGE_EFFORT", "HIGH")
+    monkeypatch.setenv("ANTIGRAVITY_BRIDGE_AGY_MODE", "Plan")
+    monkeypatch.setenv("ANTIGRAVITY_BRIDGE_AGENT", "reviewer")
+    monkeypatch.setenv("ANTIGRAVITY_BRIDGE_DISABLE_SLASH_COMMANDS", "true")
+    s = cfg.load_settings()
+    assert s.effort == "high"
+    assert s.agy_mode == "plan"
+    assert s.agent == "reviewer"
+    assert s.disable_slash_commands is True
+
+
+def test_load_settings_rejects_bad_effort_and_mode(monkeypatch):
+    import src.config as cfg
+
+    monkeypatch.setenv("ANTIGRAVITY_BRIDGE_EFFORT", "invalid")
+    with pytest.raises(cfg.ConfigError):
+        cfg.load_settings()
+
+    monkeypatch.delenv("ANTIGRAVITY_BRIDGE_EFFORT")
+    monkeypatch.setenv("ANTIGRAVITY_BRIDGE_AGY_MODE", "bad-mode")
+    with pytest.raises(cfg.ConfigError):
+        cfg.load_settings()

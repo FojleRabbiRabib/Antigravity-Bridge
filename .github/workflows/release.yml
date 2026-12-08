@@ -6,25 +6,75 @@ on:
       - 'v*.*.*'
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 jobs:
-  release:
+  lint-type:
     runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+      with:
+        python-version: '3.12'
+        cache: pip
+        cache-dependency-path: pyproject.toml
+
+    - name: Install dev dependencies
+      run: |
+        python3 -m pip install --upgrade pip
+        pip install ruff black mypy
+        pip install -e .
+
+    - name: Ruff lint
+      run: ruff check src tests
+
+    - name: Black format check
+      run: black --check src tests
+
+    - name: Mypy type check
+      run: mypy src
+
+  test:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+      with:
+        python-version: '3.12'
+        cache: pip
+        cache-dependency-path: pyproject.toml
+
+    - name: Install dependencies
+      run: |
+        python3 -m pip install --upgrade pip
+        pip install -e ".[dev]"
+
+    - name: Run tests with coverage
+      run: pytest --cov=src --cov-report=term-missing
+
+  release:
+    needs: [lint-type, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
 
     steps:
-    - uses: actions/checkout@v5
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
       with:
-        python-version: '3.11'
+        python-version: '3.12'
+        cache: pip
+        cache-dependency-path: pyproject.toml
 
     - name: Install build dependencies
       run: |
         python3 -m pip install --upgrade pip
-        pip install build wheel twine
+        pip install build twine
 
     - name: Build package
       run: |
@@ -32,14 +82,14 @@ jobs:
 
     - name: Verify package
       run: |
-        twine check dist/*
+        twine check --strict dist/*
 
     - name: Extract tag name
       id: tag
-      run: echo "tag=${GITHUB_REF#refs/tags/}" >> $GITHUB_OUTPUT
+      run: echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
 
     - name: Create GitHub Release
-      uses: softprops/action-gh-release@v2
+      uses: softprops/action-gh-release@79ade1b0108a09296cab4edce196ffe93c37fbdc # v3
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
@@ -66,6 +116,6 @@ jobs:
         files: dist/*.whl
 
     - name: Publish to PyPI
-      uses: pypa/gh-action-pypi-publish@release/v1
+      uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
       with:
         attestations: true

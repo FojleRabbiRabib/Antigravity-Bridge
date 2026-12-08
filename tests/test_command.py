@@ -80,3 +80,25 @@ def test_build_query_is_last_argument():
     c = _build(query="special query")
     assert c[-2] == "--print"
     assert c[-1] == "special query"
+
+
+def test_build_new_agy_flags():
+    c = _build(
+        effort="high",
+        agy_mode="plan",
+        agent="reviewer",
+        json_schema='{"type":"object"}',
+        disable_slash_commands=True,
+        output_format="json",
+    )
+    assert c[c.index("--effort") + 1] == "high"
+    assert c[c.index("--mode") + 1] == "plan"
+    assert c[c.index("--agent") + 1] == "reviewer"
+    assert c[c.index("--json-schema") + 1] == '{"type":"object"}'
+    assert "--disable-slash-commands" in c
+    assert c[c.index("--output-format") + 1] == "json"
+
+
+def test_build_text_output_format_omits_flag():
+    c = _build(output_format="text")
+    assert "--output-format" not in c

@@ -11,6 +11,7 @@ Two access patterns coexist:
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 from dataclasses import dataclass
@@ -57,7 +58,10 @@ def _env_float(name: str, default: float) -> float:
     if raw is None:
         return default
     try:
-        return float(raw)
+        value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError("not finite")
+        return value
     except (TypeError, ValueError):
         logger.warning(
             "Invalid %s value %r (must be a number). Using default %s.",
@@ -100,6 +104,12 @@ INLINE_CHUNK_TAIL_BYTES: Final[int] = _env_int(
 
 # New capabilities (module-level mirrors for direct import where convenient).
 MODEL: Final[str] = os.getenv("ANTIGRAVITY_BRIDGE_MODEL", "")
+EFFORT: Final[str] = os.getenv("ANTIGRAVITY_BRIDGE_EFFORT", "")
+AGY_MODE: Final[str] = os.getenv("ANTIGRAVITY_BRIDGE_AGY_MODE", "")
+AGENT: Final[str] = os.getenv("ANTIGRAVITY_BRIDGE_AGENT", "")
+DISABLE_SLASH_COMMANDS: Final[str] = os.getenv(
+    "ANTIGRAVITY_BRIDGE_DISABLE_SLASH_COMMANDS", "false"
+)
 LOG_LEVEL: Final[str] = os.getenv("ANTIGRAVITY_BRIDGE_LOG_LEVEL", "INFO")
 LOG_FORMAT: Final[str] = os.getenv("ANTIGRAVITY_BRIDGE_LOG_FORMAT", "text")
 MAX_RETRIES: Final[int] = _env_int("ANTIGRAVITY_BRIDGE_MAX_RETRIES", 2)
@@ -167,6 +177,10 @@ class Settings:
     skip_permissions: bool
     sandbox: bool
     model: str
+    effort: str
+    agy_mode: str
+    agent: str
+    disable_slash_commands: bool
     allowed_dirs: tuple[str, ...]
     log_level: str
     log_format: str
@@ -210,8 +224,26 @@ def load_settings() -> Settings:
         "ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE",
         os.getenv("ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE", "0.5"),
     )
-    if retry_backoff_base < 0:
-        raise ConfigError("ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE must be >= 0")
+    if not math.isfinite(retry_backoff_base) or retry_backoff_base < 0:
+        raise ConfigError(
+            "ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE must be a finite number >= 0"
+        )
+
+    from .command import VALID_AGY_MODES, VALID_EFFORTS
+
+    effort = os.getenv("ANTIGRAVITY_BRIDGE_EFFORT", "").strip().lower()
+    if effort and effort not in VALID_EFFORTS:
+        raise ConfigError(
+            f"ANTIGRAVITY_BRIDGE_EFFORT must be one of {sorted(VALID_EFFORTS)}, "
+            f"got: {effort!r}"
+        )
+
+    agy_mode = os.getenv("ANTIGRAVITY_BRIDGE_AGY_MODE", "").strip().lower()
+    if agy_mode and agy_mode not in VALID_AGY_MODES:
+        raise ConfigError(
+            f"ANTIGRAVITY_BRIDGE_AGY_MODE must be one of {sorted(VALID_AGY_MODES)}, "
+            f"got: {agy_mode!r}"
+        )
 
     return Settings(
         default_timeout=default_timeout,
@@ -220,6 +252,12 @@ def load_settings() -> Settings:
         ),
         sandbox=_parse_bool(os.getenv("ANTIGRAVITY_BRIDGE_SANDBOX", "false")),
         model=os.getenv("ANTIGRAVITY_BRIDGE_MODEL", ""),
+        effort=effort,
+        agy_mode=agy_mode,
+        agent=os.getenv("ANTIGRAVITY_BRIDGE_AGENT", "").strip(),
+        disable_slash_commands=_parse_bool(
+            os.getenv("ANTIGRAVITY_BRIDGE_DISABLE_SLASH_COMMANDS", "false")
+        ),
         allowed_dirs=_parse_allowed_dirs(
             os.getenv("ANTIGRAVITY_BRIDGE_ALLOWED_DIRS", "")
         ),

@@ -1,31 +1,47 @@
 [build-system]
-requires = ["setuptools>=61.0", "wheel"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "antigravity-bridge"
 dynamic = ["version"]
-description = "Lightweight MCP server bridging Claude Code to Antigravity AI via official CLI"
+description = "MCP server that lets Claude Code consult Gemini, Claude and GPT through the Antigravity (agy) CLI"
 readme = "README.md"
 license = "Apache-2.0"
+license-files = ["LICENSE"]
 authors = [
     {name = "Fojle Rabbi Rabib"}
 ]
-keywords = ["mcp", "antigravity", "ai", "coding", "assistant", "claude"]
+keywords = [
+    "mcp",
+    "model-context-protocol",
+    "mcp-server",
+    "antigravity",
+    "agy",
+    "claude-code",
+    "gemini",
+    "fastmcp",
+    "ai",
+    "llm",
+]
 classifiers = [
     "Development Status :: 5 - Production/Stable",
+    "Environment :: Console",
+    "Framework :: AsyncIO",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
-    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development",
+    "Typing :: Typed",
 ]
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
-    "mcp>=1.0.0",
+    "mcp>=2.0.0,<3",
 ]
 
 [project.optional-dependencies]
@@ -45,6 +61,8 @@ antigravity-bridge = "src:main"
 Homepage = "https://github.com/FojleRabbiRabib/Antigravity-Bridge"
 Repository = "https://github.com/FojleRabbiRabib/Antigravity-Bridge"
 Issues = "https://github.com/FojleRabbiRabib/Antigravity-Bridge/issues"
+Changelog = "https://github.com/FojleRabbiRabib/Antigravity-Bridge/blob/main/CHANGELOG.md"
+Security = "https://github.com/FojleRabbiRabib/Antigravity-Bridge/blob/main/SECURITY.md"
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -54,10 +72,11 @@ include = ["src*"]
 version = {attr = "src.__version__"}
 
 [tool.setuptools.package-data]
-src = ["*.md", "*.txt", "*.env.example"]
+src = ["py.typed"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 
 [tool.coverage.run]
@@ -70,7 +89,7 @@ show_missing = true
 
 [tool.ruff]
 line-length = 88
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
@@ -78,10 +97,10 @@ ignore = ["E501"]
 
 [tool.black]
 line-length = 88
-target-version = ["py310"]
+target-version = ["py311"]
 
 [tool.mypy]
-python_version = "3.10"
+python_version = "3.11"
 strict = true
 ignore_missing_imports = true
 exclude = ["tests/"]

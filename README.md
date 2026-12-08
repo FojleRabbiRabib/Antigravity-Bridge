@@ -3,7 +3,7 @@
 ![CI Status](https://github.com/FojleRabbiRabib/Antigravity-Bridge/actions/workflows/ci.yml/badge.svg)
 ![PyPI Version](https://img.shields.io/pypi/v/antigravity-bridge)
 ![Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)
-![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)
+![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)
 ![MCP Compatible](https://img.shields.io/badge/MCP-compatible-green.svg)
 
 A lightweight MCP (Model Context Protocol) server that enables AI coding assistants to interact with Antigravity AI through the official CLI. Zero API costs, stateless architecture, minimal dependencies. Production-ready with comprehensive CI/CD automation.
@@ -14,12 +14,12 @@ A lightweight MCP (Model Context Protocol) server that enables AI coding assista
 - **Four MCP Tools**: Basic queries, file analysis, web search, and model listing
 - **Rich MCP Surface**: Structured (Pydantic) tool outputs, proper `ToolError` reporting, tool annotations + titles, client-side logging via `Context`, server instructions, a `config://settings` resource, reusable prompts, and `model` argument completion
 - **Stateless Operation**: No sessions, caching, or complex state management (optional conversation continuation is caller-driven)
-- **Production Ready**: Async, non-blocking execution with retries, health checks, structured logging, and metrics; runs `agy --print` under a pseudo-TTY to work around upstream headless-hang bug #318
-- **Secure by Default**: Path containment, directory allowlisting, query + model validation, and binary-file guards; permission-skipping is opt-in
-- **Minimal Dependencies**: Only requires `mcp>=1.0.0` and Antigravity CLI
+- **Production Ready**: Async, non-blocking execution with retries, health checks, structured JSON output (`conversation_id`, `usage`), logging, and metrics; plain-pipe print mode by default (`FORCE_TTY=false`)
+- **Secure by Default**: Path containment, directory allowlisting, query + model validation, and binary-file guards; `SKIP_PERMISSIONS` defaults to `true` so print-mode consults run (`false` + `ALLOWED_DIRS` locks down)
+- **Minimal Dependencies**: Only requires `mcp>=2.0.0,<3` and Antigravity CLI
 - **Easy Deployment**: Support for both `uvx` and traditional `pip` installation
 - **Universal MCP Compatibility**: Works with Claude Code, Cursor, VS Code, Windsurf, Cline, Void, Cherry Studio, Augment, Roo Code, Zencoder, and any MCP-compatible client
-- **Modern Python**: Python 3.10+ with type hints and pathlib
+- **Modern Python**: Python 3.11+ with type hints and pathlib
 
 ## Prerequisites
 
@@ -73,18 +73,22 @@ All configuration is done through environment variables prefixed with `ANTIGRAVI
 | `ANTIGRAVITY_BRIDGE_DEFAULT_TIMEOUT` | `600` | Module-level default timeout |
 | `ANTIGRAVITY_BRIDGE_SKIP_PERMISSIONS` | `true` | Add `--dangerously-skip-permissions`. Default **on** so consults/investigations run (agy print mode can't prompt for approvals; without it a non-trivial query bails after planning). Set `false` + `ANTIGRAVITY_BRIDGE_ALLOWED_DIRS` to lock down. |
 | `ANTIGRAVITY_BRIDGE_SANDBOX` | `false` | Add `--sandbox` for restricted execution |
-| `ANTIGRAVITY_BRIDGE_MODEL` | _(agy default)_ | Default model override for consult tools |
+| `ANTIGRAVITY_BRIDGE_MODEL` | _(agy default)_ | Default model override for consult tools (slug or display name) |
+| `ANTIGRAVITY_BRIDGE_EFFORT` | _(agy default)_ | Reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) |
+| `ANTIGRAVITY_BRIDGE_AGY_MODE` | _(agy default)_ | Agent execution mode (`accept-edits`, `auto`, `plan`) |
+| `ANTIGRAVITY_BRIDGE_AGENT` | _(agy default)_ | Named agent for CLI sessions |
+| `ANTIGRAVITY_BRIDGE_DISABLE_SLASH_COMMANDS` | `false` | Pass `--disable-slash-commands` in print mode |
 | `ANTIGRAVITY_BRIDGE_ALLOWED_DIRS` | _(empty = unrestricted)_ | Comma/colon-separated directory allowlist |
 | `ANTIGRAVITY_BRIDGE_HEALTH_CHECK` | `true` | Cached one-time `agy --version` preflight |
 | `ANTIGRAVITY_BRIDGE_FORCE_TTY` | `false` | Run `agy --print` over plain pipes by default (reliable on current agy). Set `true` to force a pseudo-TTY only if your agy build hangs headless (upstream bug #318, agy ≤1.0.6 / Windows) |
 | `ANTIGRAVITY_BRIDGE_ALIGN_PRINT_TIMEOUT` | `true` | Pass `--print-timeout` so `agy --print` aborts on its own when the bridge timeout elapses |
-| `ANTIGRAVITY_BRIDGE_MAX_RETRIES` | `2` | Retries on transient failures (0 disables) |
+| `ANTIGRAVITY_BRIDGE_MAX_RETRIES` | `2` | Retries on network errors and empty output (0 disables). Timeouts and resumed conversations are never retried |
 | `ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE` | `0.5` | Exponential backoff base (seconds) |
 | `ANTIGRAVITY_BRIDGE_MAX_QUERY_LENGTH` | `100000` | Max prompt length (chars) |
 | `ANTIGRAVITY_BRIDGE_LOG_LEVEL` | `INFO` | Logging level |
 | `ANTIGRAVITY_BRIDGE_LOG_FORMAT` | `text` | `text` or `json` (structured) |
 | `ANTIGRAVITY_BRIDGE_MAX_INLINE_FILE_COUNT` | `30` | Max files in inline mode |
-| `ANTIGRAVITY_BRIDGE_MAX_INLINE_TOTAL_BYTES` | `1048576` (1MB) | Max total inline payload |
+| `ANTIGRAVITY_BRIDGE_MAX_INLINE_TOTAL_BYTES` | `1048576` (1MB) | Max total inline payload. The whole prompt must also fit one command-line argument (131,000 bytes on Linux, 30,000 on Windows); larger prompts get a clear error, use `at_command` mode |
 | `ANTIGRAVITY_BRIDGE_MAX_INLINE_FILE_BYTES` | `524288` (512KB) | Max per-file inline size |
 | `ANTIGRAVITY_BRIDGE_INLINE_HEAD_BYTES` | `65536` (64KB) | Head chunk for truncated files |
 | `ANTIGRAVITY_BRIDGE_INLINE_TAIL_BYTES` | `32768` (32KB) | Tail chunk for truncated files |
@@ -105,10 +109,15 @@ Direct CLI bridge for simple queries.
 - `query` (string, required): The question or prompt to send to Antigravity
 - `directory` (string, required): Working directory for the query
 - `timeout_seconds` (int, optional): Override execution timeout for this request
-- `model` (string, optional): Model override (e.g. `"gemini-3.5-flash"`)
+- `model` (string, optional): Model override (slug or display name, e.g. `"gemini-4-hydrogen-low"` or `"Gemini 4 Hydrogen (Low)"`)
 - `add_dirs` (list, optional): Extra directories to attach to the workspace
 - `conversation_id` (string, optional): Resume a specific conversation by ID
 - `continue_last` (bool, optional): Continue the most recent conversation
+- `effort` (string, optional): Reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`). Use a slug or default model (`agy` rejects `--effort` on tiered display names like `"Gemini 4 Hydrogen (Low)"`)
+- `agy_mode` (string, optional): Agent execution mode (`accept-edits`, `auto`, `plan`)
+- `agent` (string, optional): Named agent for the CLI session
+- `json_schema` (string, optional): JSON schema string or file path to enforce structured output
+- `disable_slash_commands` (bool, optional): Disable slash command/skill expansion
 
 **Example:**
 ```python
@@ -124,10 +133,15 @@ CLI bridge with file attachments for detailed analysis.
 - `files` (list, required): List of file paths relative to the directory
 - `timeout_seconds` (int, optional): Override execution timeout
 - `mode` (string, optional): `"inline"` (default) or `"at_command"`
-- `model` (string, optional): Model override
+- `model` (string, optional): Model override (slug or display name)
 - `add_dirs` (list, optional): Extra directories to attach to the workspace
 - `conversation_id` (string, optional): Resume a specific conversation by ID
 - `continue_last` (bool, optional): Continue the most recent conversation
+- `effort` (string, optional): Reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`); pair with a slug or default model
+- `agy_mode` (string, optional): Agent execution mode (`accept-edits`, `auto`, `plan`)
+- `agent` (string, optional): Named agent for the CLI session
+- `json_schema` (string, optional): JSON schema string or file path to enforce structured output
+- `disable_slash_commands` (bool, optional): Disable slash command/skill expansion
 
 **File Modes:**
 - `inline` — streams truncated file snippets directly in the prompt (binary files are skipped)
@@ -150,14 +164,19 @@ Queries with web search context. Best-effort — the model decides when to searc
 - `query` (string, required): Search query or question
 - `directory` (string, required): Working directory for command execution
 - `timeout_seconds` (int, optional): Override execution timeout
-- `model` (string, optional): Model override
+- `model` (string, optional): Model override (slug or display name)
 - `add_dirs` (list, optional): Extra directories to attach to the workspace
 - `conversation_id` (string, optional): Resume a specific conversation by ID
 - `continue_last` (bool, optional): Continue the most recent conversation
+- `effort` (string, optional): Reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`); pair with a slug or default model
+- `agy_mode` (string, optional): Agent execution mode (`accept-edits`, `auto`, `plan`)
+- `agent` (string, optional): Named agent for the CLI session
+- `json_schema` (string, optional): JSON schema string or file path to enforce structured output
+- `disable_slash_commands` (bool, optional): Disable slash command/skill expansion
 
 **Example:**
 ```python
-agy_web_search(query="latest Python 3.13 features")
+agy_web_search(query="latest Python 3.13 features", directory="/path/to/project")
 ```
 
 ### `agy_list_models`
@@ -178,7 +197,9 @@ Every tool returns a structured Pydantic object instead of a raw string:
 {
   "success": true,
   "output": "The response from Antigravity...",
-  "model": "Claude Opus 4.6 (Thinking)",
+  "model": "Gemini 4 Hydrogen (Low)",
+  "conversation_id": "533f6763-2c73-4f14-a091-a5778282cdec",
+  "usage": {"input_tokens": 11236, "output_tokens": 128, "total_tokens": 11364},
   "warnings": [],
   "duration_ms": 12450.5
 }
@@ -312,7 +333,7 @@ Zencoder menu → `Tools` → `Add Custom MCP`
 - **Adaptive Timeout**: Defaults to 600 seconds, overridable per request or via env var
 - **Attachment Guardrails**: Inline mode enforces byte/quantity caps; `@` mode delegates to Antigravity CLI
 - **Fail-Fast**: Clear error messages with simple error handling
-- **Zero Extra Dependencies**: Only `mcp>=1.0.0` beyond the Antigravity CLI
+- **Zero Extra Dependencies**: Only `mcp>=2.0.0,<3` beyond the Antigravity CLI
 
 ### Module Structure
 ```
@@ -325,7 +346,7 @@ src/
 ├── command.py         # Typed agy argv builder (AgyCommand)
 ├── cli.py             # Async subprocess execution, retry, health check
 ├── observability.py   # Structured logging (text/JSON), request IDs, metrics
-└── tools.py           # MCP tool definitions (FastMCP, async)
+└── tools.py           # MCP tool definitions (MCPServer, async)
 ```
 
 ### File Handling Safeguards
