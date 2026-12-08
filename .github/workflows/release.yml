@@ -89,7 +89,7 @@ jobs:
       run: echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
 
     - name: Create GitHub Release
-      uses: softprops/action-gh-release@79ade1b0108a09296cab4edce196ffe93c37fbdc # v3
+      uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       with:
