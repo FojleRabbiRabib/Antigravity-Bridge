@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "antigravity-bridge": {
-      "command": "python3",
+      "command": "venv/bin/python",
       "args": ["-m", "src"]
     }
   }
