@@ -66,10 +66,10 @@ python3 -c "import src; print('Package works!')"
 ### Core Design Principles
 - **CLI-First**: Direct subprocess calls to `agy --print`
 - **Stateless**: Each tool call is independent with no session state
-- **Adaptive Timeout**: Defaults to 120 seconds; override per call or via env var
+- **Adaptive Timeout**: Defaults to 600 seconds; override per call or via env var
 - **Attachment Guardrails**: Inline mode enforces byte/quantity caps; `at_command` mode lets Antigravity CLI manage files
 - **Fail-Fast**: Clear error messages with simple error handling
-- **Zero Dependencies**: Only `mcp>=1.22.0,<2` and external Antigravity CLI
+- **Zero Dependencies**: Only `mcp>=2.0.0,<3` and external Antigravity CLI
 
 ### Module Structure
 ```
@@ -117,17 +117,17 @@ src/
 - `setup_logging(level, fmt)` — text or JSON handler
 - `new_request_id()` / `record_call()` / `get_logger()` — request IDs + structured metrics
 
-**`src/tools.py`** — MCP tool definitions (FastMCP, async)
-- `agy_consult()` — simple query tool
-- `agy_consult_with_files()` — file context tool
-- `agy_web_search()` — web search tool
-- `agy_list_models()` — list available models
-- `settings_resource()` — `config://settings` resource (live config + version)
-- `investigate_project()` / `code_review()` / `consult()` — reusable prompt templates
-- `_complete_arguments()` — `@mcp.completion` for `model` argument
-- `AgyResult` — Pydantic structured output model; `_validate_query`/`_validate_model` helpers
-- `main()` — logging init, config validation, signal handlers, `mcp.run()`
-- SDK features in use: structured output, `ToolError` on failure, tool annotations + titles, `Context` client logging, server `instructions`, `@mcp.prompt`, `@mcp.resource`, `@mcp.completion`
+- **`src/tools.py`** — MCP tool definitions (`MCPServer`, async)
+  - `agy_consult()` — simple query tool
+  - `agy_consult_with_files()` — file context tool
+  - `agy_web_search()` — web search tool
+  - `agy_list_models()` — list available models
+  - `settings_resource()` — `config://settings` resource (live config + version)
+  - `investigate_project()` / `code_review()` / `consult()` — reusable prompt templates
+  - `_complete_arguments()` — `@mcp.completion` for `model` argument
+  - `AgyResult` — Pydantic structured output model; `_validate_query`/`_validate_model`/`_validate_effort`/`_validate_agy_mode` helpers
+  - `main()` — logging init, config validation, signal handlers, `mcp.run()`
+  - SDK features in use: structured output, `ToolError` on failure, tool annotations + titles, `Context` client logging & progress, server `instructions`, `@mcp.prompt`, `@mcp.resource`, `@mcp.completion`
 
 ### Configuration
 
@@ -139,9 +139,14 @@ All environment variables prefixed with `ANTIGRAVITY_BRIDGE_`:
 | `ANTIGRAVITY_BRIDGE_DEFAULT_TIMEOUT` | `600` | Module-level default timeout |
 | `ANTIGRAVITY_BRIDGE_SKIP_PERMISSIONS` | `true` | Add `--dangerously-skip-permissions`. Default **on** so consults/investigations actually run — agy print mode can't prompt for tool approvals, so without it a non-trivial query bails after planning (returns only the "I will…" narration). Set `false` **and** configure `ANTIGRAVITY_BRIDGE_ALLOWED_DIRS` to lock the server down. |
 | `ANTIGRAVITY_BRIDGE_SANDBOX` | `false` | Enable sandbox mode |
-| `ANTIGRAVITY_BRIDGE_MODEL` | _(agy default)_ | Default model override |
+| `ANTIGRAVITY_BRIDGE_MODEL` | _(agy default)_ | Default model override (slug or display name) |
+| `ANTIGRAVITY_BRIDGE_EFFORT` | _(agy default)_ | Reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`) |
+| `ANTIGRAVITY_BRIDGE_AGY_MODE` | _(agy default)_ | Agent execution mode (`accept-edits`, `auto`, `plan`) |
+| `ANTIGRAVITY_BRIDGE_AGENT` | _(agy default)_ | Named agent for CLI sessions |
+| `ANTIGRAVITY_BRIDGE_DISABLE_SLASH_COMMANDS` | `false` | Disable slash command/skill expansion in print mode |
 | `ANTIGRAVITY_BRIDGE_ALLOWED_DIRS` | _(empty = unrestricted)_ | Directory allowlist (comma/colon-separated) |
 | `ANTIGRAVITY_BRIDGE_HEALTH_CHECK` | `true` | Cached `agy --version` preflight |
+| `ANTIGRAVITY_BRIDGE_ALIGN_PRINT_TIMEOUT` | `true` | Pass `--print-timeout` aligned to bridge timeout |
 | `ANTIGRAVITY_BRIDGE_FORCE_TTY` | `false` | Run `agy --print` over plain pipes by default (reliable on current agy; a PTY forces TUI mode where agy can exit without flushing the response). Set `true` only if your agy build hangs headless (upstream bug #318, agy ≤1.0.6 / Windows). |
 | `ANTIGRAVITY_BRIDGE_MAX_RETRIES` | `2` | Retries on network errors and empty output. Timeouts and resumed conversations (`conversation_id`/`continue_last`) are never retried |
 | `ANTIGRAVITY_BRIDGE_RETRY_BACKOFF_BASE` | `0.5` | Exponential backoff base (s) |
@@ -215,5 +220,5 @@ All four tools return a structured `AgyResult` (`{success, output, model, warnin
 - **Entry Point**: `antigravity-bridge = "src:main"`
 - **License**: Apache 2.0
 - **Author**: Fojle Rabbi Rabib
-- **Python**: 3.10+
-- **Dependencies**: `mcp>=1.22.0,<2`
+- **Python**: 3.11+
+- **Dependencies**: `mcp>=2.0.0,<3`

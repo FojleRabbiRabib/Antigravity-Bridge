@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-12-08
+
+### Changed (Breaking)
+- **Migrated to MCP Python SDK v2 (`mcp>=2.0.0,<3`) and Python 3.11+.** Replaced `FastMCP` (`mcp.server.fastmcp`) with `MCPServer` (`mcp.server.mcpserver`), updated `ToolAnnotations` to snake_case fields (`read_only_hint`/`open_world_hint`), and passed `version`/`title`/`description` directly to `MCPServer`.
+- **`agy` print mode now uses `--output-format json` by default.** Responses are parsed from `agy`'s structured JSON envelope (`conversation_id`, `status`, `response`, `usage`) with plain-text fallback.
+
+### Added
+- **`conversation_id` and `usage` on `AgyResult` and `AgyOutcome`**, making multi-turn conversation resumption and token accounting visible to MCP clients.
+- **New `agy 1.5.26` options on `agy_consult`, `agy_consult_with_files`, and `agy_web_search`** (plus `ANTIGRAVITY_BRIDGE_*` env defaults in `config.py`, `Settings`, and `config://settings`):
+  - `effort` / `ANTIGRAVITY_BRIDGE_EFFORT` (`low`, `medium`, `high`, `xhigh`, `max`)
+  - `agy_mode` / `ANTIGRAVITY_BRIDGE_AGY_MODE` (`accept-edits`, `auto`, `plan`)
+  - `agent` / `ANTIGRAVITY_BRIDGE_AGENT`
+  - `json_schema` (structured output schema string or file path)
+  - `disable_slash_commands` / `ANTIGRAVITY_BRIDGE_DISABLE_SLASH_COMMANDS`
+- **Model slug support.** `_parse_model_entries` and `_validate_model` now accept both model slugs (e.g. `gemini-4-hydrogen-low`) and display names (e.g. `Gemini 4 Hydrogen (Low)`).
+- **MCP progress notifications** (`ctx.report_progress`) during tool execution.
+- **`.github/dependabot.yml`** for weekly `pip` and `github-actions` updates; SHA-pinned all GitHub Actions and gated `release.yml` PyPI publishing on green `lint-type` and `test` jobs.
+
+### Fixed
+- Includes all fixes from `1.2.2` below (now folded into `2.0.0`), plus `main()` re-configuring logging from validated `Settings` and `prepare_at_command_prompt` warning paths matching `prepare_inline_payload`.
+
 ## [1.2.2] - 2026-11-20
 
 ### Fixed

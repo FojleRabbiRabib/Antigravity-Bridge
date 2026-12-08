@@ -163,10 +163,10 @@ def prepare_at_command_prompt(
             warnings.append(f"Skipped file outside working directory: {original_path}")
             continue
         if not Path(abs_path).exists():
-            warnings.append(f"Skipped missing file: {original_path}")
+            warnings.append(f"Skipped missing file: {rel_path}")
             continue
         if not Path(abs_path).is_file():
-            warnings.append(f"Skipped non-regular file: {original_path}")
+            warnings.append(f"Skipped non-regular file: {rel_path}")
             continue
         if processed >= config.MAX_INLINE_FILE_COUNT:
             warnings.append(

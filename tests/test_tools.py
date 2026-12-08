@@ -88,6 +88,8 @@ async def test_agy_consult_is_async_and_delegates(tmp_path, monkeypatch):
         add_dirs=(),
         conversation_id="",
         continue_last=False,
+        *extra,
+        **kwargs,
     ):
         captured.update(query=query, directory=directory, model=model)
         return _ok("response", model=model)
@@ -116,6 +118,8 @@ async def test_agy_consult_forwards_model(tmp_path, monkeypatch):
         add_dirs=(),
         conversation_id="",
         continue_last=False,
+        *extra,
+        **kwargs,
     ):
         captured["model"] = model
         return _ok("ok", model=model)
@@ -260,6 +264,8 @@ async def test_agy_consult_with_files_delegates(tmp_path, monkeypatch):
         add_dirs=(),
         conversation_id="",
         continue_last=False,
+        *extra,
+        **kwargs,
     ):
         captured.update(mode=mode, files_list=files_list)
         return _ok("review")
@@ -306,6 +312,8 @@ async def test_agy_web_search_prepends_instruction(tmp_path, monkeypatch):
         add_dirs=(),
         conversation_id="",
         continue_last=False,
+        *extra,
+        **kwargs,
     ):
         captured.update(
             query=query,
@@ -406,9 +414,27 @@ async def test_validate_model_accepts_every_real_display_name(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "bad", ["gemini-3.8-flash-low", "Gemini 3.8 Flash", "Fetching available models..."]
+    "slug",
+    [
+        "gemini-3.8-flash-low",
+        "claude-sonnet-4-6",
+    ],
 )
-async def test_validate_model_rejects_slugs_partials_and_header(monkeypatch, bad):
+async def test_validate_model_accepts_every_real_slug(monkeypatch, slug):
+    import src.tools as tools
+
+    async def fake():
+        return _ok(_MODELS_OUTPUT)
+
+    monkeypatch.setattr(tools.cli, "execute_antigravity_models_outcome_async", fake)
+    tools._models_cache = None
+    await tools._validate_model(slug)
+
+
+@pytest.mark.parametrize(
+    "bad", ["sonnet", "Gemini 3.8 Flash", "Fetching available models..."]
+)
+async def test_validate_model_rejects_partials_and_header(monkeypatch, bad):
     import src.tools as tools
 
     async def fake():
@@ -505,10 +531,10 @@ def test_tools_carry_annotations_and_titles():
     consult = by_name["agy_consult"]
     assert consult.title == "Consult Antigravity (agy)"
     assert consult.annotations is not None
-    assert consult.annotations.readOnlyHint is False
-    assert consult.annotations.openWorldHint is True
+    assert consult.annotations.read_only_hint is False
+    assert consult.annotations.open_world_hint is True
     models = by_name["agy_list_models"]
-    assert models.annotations.readOnlyHint is True
+    assert models.annotations.read_only_hint is True
 
 
 @pytest.mark.parametrize(
@@ -521,8 +547,8 @@ def test_tools_that_run_agy_are_not_read_only(name):
     import src.tools as tools
 
     tool = {t.name: t for t in tools.mcp._tool_manager.list_tools()}[name]
-    assert tool.annotations.readOnlyHint is False
-    assert tool.annotations.openWorldHint is True
+    assert tool.annotations.read_only_hint is False
+    assert tool.annotations.open_world_hint is True
 
 
 class _BrokenCtx:
@@ -866,7 +892,7 @@ def test_mcp_server_advertises_app_version():
     import src
     import src.tools as tools
 
-    advertised = tools.mcp._mcp_server.version
+    advertised = tools.mcp.version
     assert advertised == src.__version__
     from importlib.metadata import version as pkg_version
 
@@ -885,12 +911,14 @@ def test_mcp_handshake_advertises_app_version():
         '"params":{"protocolVersion":"2024-11-05","capabilities":{},'
         '"clientInfo":{"name":"t","version":"1"}}}\n'
     )
+    # Generous timeout: a cold interpreter plus the mcp import can take several
+    # seconds on a loaded CI runner; it only guards against a hung server.
     proc = subprocess.run(
-        ["python3", "-m", "src"],
+        [sys.executable, "-m", "src"],
         input=req,
         text=True,
         capture_output=True,
-        timeout=8,
+        timeout=60,
         cwd=str(repo_root),
     )
     assert proc.returncode == 0, f"server exited {proc.returncode}: {proc.stderr}"
@@ -977,3 +1005,32 @@ def test_main_shutdown_handler_exits_cleanly(monkeypatch):
     with pytest.raises(SystemExit) as exc_info:
         captured[tools.signal.SIGTERM](15, None)
     assert exc_info.value.code == 0
+
+
+async def test_agy_consult_rejects_bad_effort_and_agy_mode(tmp_path):
+    import src.tools as tools
+
+    with pytest.raises(tools.ToolError, match="Unsupported effort"):
+        await tools.agy_consult("Hi", str(tmp_path), None, effort="extreme")
+
+    with pytest.raises(tools.ToolError, match="Unsupported agy_mode"):
+        await tools.agy_consult("Hi", str(tmp_path), None, agy_mode="yolo")
+
+
+async def test_agy_consult_propagates_conversation_id_and_usage(tmp_path, monkeypatch):
+    import src.tools as tools
+
+    async def fake(*args, **kwargs):
+        return tools.cli.AgyOutcome(
+            success=True,
+            output="done",
+            model="Gemini 4 Hydrogen (Low)",
+            duration_ms=12.5,
+            conversation_id="conv-xyz",
+            usage={"total_tokens": 42},
+        )
+
+    monkeypatch.setattr(tools.cli, "execute_antigravity_simple_outcome_async", fake)
+    res = await tools.agy_consult("Hi", str(tmp_path), None)
+    assert res.conversation_id == "conv-xyz"
+    assert res.usage == {"total_tokens": 42}

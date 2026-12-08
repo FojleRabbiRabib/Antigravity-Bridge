@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import os
 import re
@@ -97,6 +98,8 @@ class AgyOutcome:
     warnings: list[str] = field(default_factory=list)
     model: str = ""
     duration_ms: float | None = None
+    conversation_id: str = ""
+    usage: dict[str, int] | None = None
 
 
 def _record(
@@ -344,7 +347,7 @@ async def _run_agy_pty(cmd: list[str], cwd: str, timeout: int) -> _ExecResult:
 
         try:
             data = await asyncio.wait_for(_read_and_reap(), timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             _terminate_process_group(proc)
             with contextlib.suppress(Exception):
                 await proc.wait()
@@ -419,7 +422,7 @@ async def _run_agy_async(
                 proc.communicate(), timeout=timeout
             )
             completed = True
-        except asyncio.TimeoutError:
+        except TimeoutError:
             _kill_group(proc.pid)
             with contextlib.suppress(ProcessLookupError):
                 proc.kill()
@@ -537,7 +540,7 @@ async def ensure_healthy() -> bool:
                 stdin=asyncio.subprocess.DEVNULL,
             )
             await asyncio.wait_for(proc.communicate(), timeout=10)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             # The timed-out subprocess is still alive — reap it to avoid leaks.
             # NOTE: this must precede the OSError handler. On Python 3.11+
             # asyncio.TimeoutError aliases the builtin TimeoutError, which is a
@@ -560,6 +563,48 @@ async def ensure_healthy() -> bool:
         return healthy
 
 
+def _parse_agy_json_output(
+    raw: str,
+) -> tuple[bool, str, str, dict[str, int] | None]:
+    """Parse ``agy --output-format json`` stdout when present.
+
+    Returns ``(success, text, conversation_id, usage)``. Falls back to raw text
+    if stdout is not a JSON payload from ``agy`` (e.g. plain-text mocks).
+    """
+    stripped = raw.strip()
+    if not stripped.startswith("{"):
+        return True, stripped, "", None
+    try:
+        payload = json.loads(stripped)
+    except json.JSONDecodeError:
+        return True, stripped, "", None
+    if not isinstance(payload, dict) or (
+        "status" not in payload and "response" not in payload
+    ):
+        return True, stripped, "", None
+
+    conv_id = str(payload.get("conversation_id") or "")
+    raw_usage = payload.get("usage")
+    usage: dict[str, int] | None = None
+    if isinstance(raw_usage, dict):
+        parsed_usage = {
+            str(k): int(v)
+            for k, v in raw_usage.items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+        if parsed_usage:
+            usage = parsed_usage
+
+    status = str(payload.get("status") or "").upper()
+    response = str(payload.get("response") or "").strip()
+    if status and status != "SUCCESS":
+        err = payload.get("error") or response or f"status={status}"
+        return False, f"Antigravity CLI Error: {err}", conv_id, usage
+    if not response:
+        return False, NO_OUTPUT_MESSAGE, conv_id, usage
+    return True, response, conv_id, usage
+
+
 def _build_command(
     *,
     query: str,
@@ -570,6 +615,11 @@ def _build_command(
     add_dirs: tuple[str, ...] = (),
     conversation_id: str = "",
     continue_last: bool = False,
+    effort: str = "",
+    agy_mode: str = "",
+    agent: str = "",
+    json_schema: str = "",
+    disable_slash_commands: bool | None = None,
 ) -> list[str]:
     return AgyCommand(
         query=query,
@@ -582,6 +632,16 @@ def _build_command(
         conversation_id=conversation_id,
         continue_last=continue_last,
         align_print_timeout=settings.align_print_timeout,
+        output_format="json",
+        effort=effort or settings.effort,
+        agy_mode=agy_mode or settings.agy_mode,
+        agent=agent or settings.agent,
+        json_schema=json_schema,
+        disable_slash_commands=(
+            settings.disable_slash_commands
+            if disable_slash_commands is None
+            else disable_slash_commands
+        ),
     ).build()
 
 
@@ -593,6 +653,11 @@ async def execute_antigravity_simple_async(
     add_dirs: tuple[str, ...] = (),
     conversation_id: str = "",
     continue_last: bool = False,
+    effort: str = "",
+    agy_mode: str = "",
+    agent: str = "",
+    json_schema: str = "",
+    disable_slash_commands: bool | None = None,
 ) -> str:
     """Backward-compatible string return (delegates to the outcome variant)."""
     return (
@@ -604,6 +669,11 @@ async def execute_antigravity_simple_async(
             add_dirs,
             conversation_id,
             continue_last,
+            effort,
+            agy_mode,
+            agent,
+            json_schema,
+            disable_slash_commands,
         )
     ).output
 
@@ -616,6 +686,11 @@ async def execute_antigravity_simple_outcome_async(
     add_dirs: tuple[str, ...] = (),
     conversation_id: str = "",
     continue_last: bool = False,
+    effort: str = "",
+    agy_mode: str = "",
+    agent: str = "",
+    json_schema: str = "",
+    disable_slash_commands: bool | None = None,
 ) -> AgyOutcome:
     """Run a simple query and return a structured :class:`AgyOutcome`."""
     err = _check_workspace(directory, add_dirs=add_dirs) or _prompt_size_error(query)
@@ -636,6 +711,11 @@ async def execute_antigravity_simple_outcome_async(
         add_dirs=add_dirs,
         conversation_id=conversation_id,
         continue_last=continue_last,
+        effort=effort,
+        agy_mode=agy_mode,
+        agent=agent,
+        json_schema=json_schema,
+        disable_slash_commands=disable_slash_commands,
     )
     request_id = observability.new_request_id()
     start = time.monotonic()
@@ -649,12 +729,26 @@ async def execute_antigravity_simple_outcome_async(
         allow_retry=not (conversation_id or continue_last),
     )
     used_model = model or settings.model
-    _record(request_id, start, result, tool="agy_consult", model=used_model)
+    success = result.success
+    output = result.output
+    out_conv_id = ""
+    usage: dict[str, int] | None = None
+    if result.success:
+        success, output, out_conv_id, usage = _parse_agy_json_output(result.output)
+    _record(
+        request_id,
+        start,
+        _ExecResult(success, output, result.stderr, result.timed_out),
+        tool="agy_consult",
+        model=used_model,
+    )
     return AgyOutcome(
-        success=result.success,
-        output=result.output,
+        success=success,
+        output=output,
         model=used_model,
         duration_ms=round((time.monotonic() - start) * 1000.0, 2),
+        conversation_id=out_conv_id,
+        usage=usage,
     )
 
 
@@ -668,6 +762,11 @@ async def execute_antigravity_with_files_async(
     add_dirs: tuple[str, ...] = (),
     conversation_id: str = "",
     continue_last: bool = False,
+    effort: str = "",
+    agy_mode: str = "",
+    agent: str = "",
+    json_schema: str = "",
+    disable_slash_commands: bool | None = None,
 ) -> str:
     """Backward-compatible string return (delegates to the outcome variant)."""
     return (
@@ -681,6 +780,11 @@ async def execute_antigravity_with_files_async(
             add_dirs,
             conversation_id,
             continue_last,
+            effort,
+            agy_mode,
+            agent,
+            json_schema,
+            disable_slash_commands,
         )
     ).output
 
@@ -695,6 +799,11 @@ async def execute_antigravity_with_files_outcome_async(
     add_dirs: tuple[str, ...] = (),
     conversation_id: str = "",
     continue_last: bool = False,
+    effort: str = "",
+    agy_mode: str = "",
+    agent: str = "",
+    json_schema: str = "",
+    disable_slash_commands: bool | None = None,
 ) -> AgyOutcome:
     """Run a file-context query and return a structured :class:`AgyOutcome`."""
     err = _check_workspace(directory, add_dirs=add_dirs)
@@ -752,6 +861,11 @@ async def execute_antigravity_with_files_outcome_async(
         add_dirs=add_dirs,
         conversation_id=conversation_id,
         continue_last=continue_last,
+        effort=effort,
+        agy_mode=agy_mode,
+        agent=agent,
+        json_schema=json_schema,
+        disable_slash_commands=disable_slash_commands,
     )
     request_id = observability.new_request_id()
     start = time.monotonic()
@@ -765,25 +879,35 @@ async def execute_antigravity_with_files_outcome_async(
         allow_retry=not (conversation_id or continue_last),
     )
     used_model = model or settings.model
+    success = result.success
+    parsed_output = result.output
+    out_conv_id = ""
+    usage: dict[str, int] | None = None
+    if result.success:
+        success, parsed_output, out_conv_id, usage = _parse_agy_json_output(
+            result.output
+        )
     _record(
         request_id,
         start,
-        result,
+        _ExecResult(success, parsed_output, result.stderr, result.timed_out),
         tool="agy_consult_with_files",
         model=used_model,
     )
 
     if warnings:
         warning_block = "Warnings:\n" + "\n".join(f"- {w}" for w in warnings)
-        output = f"{warning_block}\n\n{result.output}"
+        output = f"{warning_block}\n\n{parsed_output}"
     else:
-        output = result.output
+        output = parsed_output
     return AgyOutcome(
-        success=result.success,
+        success=success,
         output=output,
         warnings=list(warnings),
         model=used_model,
         duration_ms=round((time.monotonic() - start) * 1000.0, 2),
+        conversation_id=out_conv_id,
+        usage=usage,
     )
 
 

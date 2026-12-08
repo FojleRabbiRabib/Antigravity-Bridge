@@ -41,7 +41,7 @@ class _FakeProc:
 
 class _TimeoutProc(_FakeProc):
     async def communicate(self):
-        raise asyncio.TimeoutError()
+        raise TimeoutError()
 
 
 def _patch_exec(monkeypatch, proc, capture=None):
@@ -1548,3 +1548,43 @@ async def test_oversized_at_command_prompt_does_not_suggest_at_command(
     )
     assert not out.success
     assert "use mode='at_command'" not in out.output
+
+
+async def test_json_output_parses_conversation_id_and_usage(tmp_path, monkeypatch):
+    import json
+
+    import src.cli as cli
+
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "agy")
+    payload = json.dumps(
+        {
+            "conversation_id": "conv-abc-123",
+            "status": "SUCCESS",
+            "response": "Hello back\n",
+            "usage": {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12},
+        }
+    ).encode()
+    cap = {}
+    _patch_exec(monkeypatch, _FakeProc(0, payload, b""), cap)
+    out = await cli.execute_antigravity_simple_outcome_async("Hi", str(tmp_path))
+    assert out.success is True
+    assert out.output == "Hello back"
+    assert out.conversation_id == "conv-abc-123"
+    assert out.usage == {"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}
+
+
+async def test_json_output_error_status_fails(tmp_path, monkeypatch):
+    import json
+
+    import src.cli as cli
+
+    monkeypatch.setattr(cli.shutil, "which", lambda _: "agy")
+    payload = json.dumps(
+        {"conversation_id": "c1", "status": "ERROR", "error": "quota exceeded"}
+    ).encode()
+    cap = {}
+    _patch_exec(monkeypatch, _FakeProc(0, payload, b""), cap)
+    out = await cli.execute_antigravity_simple_outcome_async("Hi", str(tmp_path))
+    assert out.success is False
+    assert "quota exceeded" in out.output
+    assert out.conversation_id == "c1"
