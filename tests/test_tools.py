@@ -892,15 +892,12 @@ def test_mcp_server_name():
 
 
 def test_mcp_server_advertises_app_version():
-    """The handshake must report the app version, not the mcp SDK version."""
+    """The server must explicitly set version to src.__version__, not leave it blank."""
     import src
     import src.tools as tools
 
-    advertised = tools.mcp.version
-    assert advertised == src.__version__
-    from importlib.metadata import version as pkg_version
-
-    assert advertised != pkg_version("mcp")
+    assert tools.mcp.version == src.__version__
+    assert tools.MCPServer("probe").version != src.__version__
 
 
 def test_mcp_handshake_advertises_app_version():
