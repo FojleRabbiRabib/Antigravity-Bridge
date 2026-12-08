@@ -113,7 +113,7 @@ Direct CLI bridge for simple queries.
 - `add_dirs` (list, optional): Extra directories to attach to the workspace
 - `conversation_id` (string, optional): Resume a specific conversation by ID
 - `continue_last` (bool, optional): Continue the most recent conversation
-- `effort` (string, optional): Reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`)
+- `effort` (string, optional): Reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`). Use a slug or default model (`agy` rejects `--effort` on tiered display names like `"Gemini 4 Hydrogen (Low)"`)
 - `agy_mode` (string, optional): Agent execution mode (`accept-edits`, `auto`, `plan`)
 - `agent` (string, optional): Named agent for the CLI session
 - `json_schema` (string, optional): JSON schema string or file path to enforce structured output
@@ -133,10 +133,15 @@ CLI bridge with file attachments for detailed analysis.
 - `files` (list, required): List of file paths relative to the directory
 - `timeout_seconds` (int, optional): Override execution timeout
 - `mode` (string, optional): `"inline"` (default) or `"at_command"`
-- `model` (string, optional): Model override
+- `model` (string, optional): Model override (slug or display name)
 - `add_dirs` (list, optional): Extra directories to attach to the workspace
 - `conversation_id` (string, optional): Resume a specific conversation by ID
 - `continue_last` (bool, optional): Continue the most recent conversation
+- `effort` (string, optional): Reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`); pair with a slug or default model
+- `agy_mode` (string, optional): Agent execution mode (`accept-edits`, `auto`, `plan`)
+- `agent` (string, optional): Named agent for the CLI session
+- `json_schema` (string, optional): JSON schema string or file path to enforce structured output
+- `disable_slash_commands` (bool, optional): Disable slash command/skill expansion
 
 **File Modes:**
 - `inline` — streams truncated file snippets directly in the prompt (binary files are skipped)
@@ -159,10 +164,15 @@ Queries with web search context. Best-effort — the model decides when to searc
 - `query` (string, required): Search query or question
 - `directory` (string, required): Working directory for command execution
 - `timeout_seconds` (int, optional): Override execution timeout
-- `model` (string, optional): Model override
+- `model` (string, optional): Model override (slug or display name)
 - `add_dirs` (list, optional): Extra directories to attach to the workspace
 - `conversation_id` (string, optional): Resume a specific conversation by ID
 - `continue_last` (bool, optional): Continue the most recent conversation
+- `effort` (string, optional): Reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`); pair with a slug or default model
+- `agy_mode` (string, optional): Agent execution mode (`accept-edits`, `auto`, `plan`)
+- `agent` (string, optional): Named agent for the CLI session
+- `json_schema` (string, optional): JSON schema string or file path to enforce structured output
+- `disable_slash_commands` (bool, optional): Disable slash command/skill expansion
 
 **Example:**
 ```python

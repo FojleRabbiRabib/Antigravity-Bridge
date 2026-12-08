@@ -63,14 +63,16 @@ _INSTRUCTIONS = (
     "specific files in the workspace (code review, multi-file comparison).\n"
     "- `agy_web_search`: get live, current information from the web with "
     "sources — recent events, latest docs/APIs, version-specific details.\n"
-    "- `agy_list_models`: see which models are selectable; pass the name via "
-    "`model`.\n"
-    "Reach for these whenever a different model's perspective, an independent "
-    "verification, or up-to-date web info would improve the answer. Calls are "
-    "stateless on this side; pass `conversation_id`/`continue_last` to resume "
-    "an agy-held conversation. Each tool returns a structured `AgyResult` "
-    "(`output`, `model`, `warnings`, `duration_ms`) and raises an error on "
-    "failure. Read `config://settings` for the live configuration."
+    "- `agy_list_models`: see which models are selectable (`<slug>\\t<name>`); "
+    "pass either the slug or display name via `model`.\n"
+    "Optional controls: `effort` (`low|medium|high|xhigh|max`; pass a slug or "
+    "default model because `agy` rejects `--effort` on tiered display names), "
+    "`agy_mode` (`accept-edits|auto|plan`), `agent`, `json_schema`, and "
+    "`disable_slash_commands`. Calls are stateless on this side; pass "
+    "`conversation_id` or `continue_last` to resume an agy-held conversation. "
+    "Each tool returns a structured `AgyResult` (`output`, `model`, "
+    "`conversation_id`, `usage`, `warnings`, `duration_ms`) and raises an error "
+    "on failure. Read `config://settings` for the live configuration."
 )
 
 mcp = MCPServer(
@@ -292,6 +294,8 @@ async def agy_consult(
             side; ``agy`` holds the conversation).
         continue_last: If True, continue the most recent conversation.
         effort: Reasoning effort (``low``, ``medium``, ``high``, ``xhigh``, ``max``).
+            Use a slug or default model; ``agy`` rejects ``--effort`` on tiered
+            display names (e.g. ``Gemini 4 Hydrogen (Low)``).
         agy_mode: Agent execution mode (``accept-edits``, ``auto``, ``plan``).
         agent: Named agent for the CLI session.
         json_schema: Optional JSON schema string or path to enforce output.
@@ -380,6 +384,8 @@ async def agy_consult_with_files(
         conversation_id: Resume a specific conversation by ID.
         continue_last: If True, continue the most recent conversation.
         effort: Reasoning effort (``low``, ``medium``, ``high``, ``xhigh``, ``max``).
+            Use a slug or default model; ``agy`` rejects ``--effort`` on tiered
+            display names (e.g. ``Gemini 4 Hydrogen (Low)``).
         agy_mode: Agent execution mode (``accept-edits``, ``auto``, ``plan``).
         agent: Named agent for the CLI session.
         json_schema: Optional JSON schema string or path to enforce output.
@@ -476,6 +482,8 @@ async def agy_web_search(
         conversation_id: Resume a specific conversation by ID.
         continue_last: If True, continue the most recent conversation.
         effort: Reasoning effort (``low``, ``medium``, ``high``, ``xhigh``, ``max``).
+            Use a slug or default model; ``agy`` rejects ``--effort`` on tiered
+            display names (e.g. ``Gemini 4 Hydrogen (Low)``).
         agy_mode: Agent execution mode (``accept-edits``, ``auto``, ``plan``).
         agent: Named agent for the CLI session.
         json_schema: Optional JSON schema string or path to enforce output.
@@ -527,7 +535,7 @@ async def agy_web_search(
 @mcp.tool(
     name="agy_list_models",
     title="List Antigravity models",
-    description="List the AI models available to consult (e.g. Gemini, Claude, GPT variants). Call this first to discover valid `model` values for `agy_consult`, `agy_consult_with_files`, and `agy_web_search`.",
+    description="List the AI models available to consult as `<slug>\\t<Display Name>` lines. Call this first to discover valid `model` values (either slug or display name) for `agy_consult`, `agy_consult_with_files`, and `agy_web_search`.",
     annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
     structured_output=True,
 )
@@ -538,8 +546,8 @@ async def agy_list_models(ctx: _Ctx) -> AgyResult:
         ctx: MCP request context (injected).
 
     Returns:
-        An :class:`AgyResult` whose ``output`` lists one model name per line
-        (the exact values accepted by the ``model`` parameter).
+        An :class:`AgyResult` whose ``output`` lists one ``<slug>\\t<Display Name>``
+        entry per line (either column is accepted by the ``model`` parameter).
     """
     await _notify(ctx, "info", "agy_list_models: enumerating models")
     outcome = await cli.execute_antigravity_models_outcome_async()
@@ -556,9 +564,10 @@ async def agy_list_models(ctx: _Ctx) -> AgyResult:
             _model_slugs_cache[slug] = name
         _models_cache = names
     await _notify(ctx, "info", f"agy_list_models: {len(names)} model(s)")
+    formatted = "\n".join(f"{slug}\t{name}" for slug, name in entries)
     return AgyResult(
         success=True,
-        output="\n".join(names) if names else outcome.output,
+        output=formatted if entries else outcome.output,
         duration_ms=outcome.duration_ms,
     )
 

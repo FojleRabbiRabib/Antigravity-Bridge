@@ -21,7 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `agent` / `ANTIGRAVITY_BRIDGE_AGENT`
   - `json_schema` (structured output schema string or file path)
   - `disable_slash_commands` / `ANTIGRAVITY_BRIDGE_DISABLE_SLASH_COMMANDS`
-- **Model slug support.** `_parse_model_entries` and `_validate_model` now accept both model slugs (e.g. `gemini-4-hydrogen-low`) and display names (e.g. `Gemini 4 Hydrogen (Low)`).
+- **Model slug support.** `_parse_model_entries` and `_validate_model` now accept both model slugs (e.g. `gemini-4-hydrogen-low`) and display names (e.g. `Gemini 4 Hydrogen (Low)`), and `agy_list_models` returns `<slug>\t<Display Name>` lines.
 - **MCP progress notifications** (`ctx.report_progress`) during tool execution.
 - **`.github/dependabot.yml`** for weekly `pip` and `github-actions` updates; SHA-pinned all GitHub Actions and gated `release.yml` PyPI publishing on green `lint-type` and `test` jobs.
 

@@ -161,28 +161,28 @@ All environment variables prefixed with `ANTIGRAVITY_BRIDGE_`:
 
 ## MCP Primitives
 
-All four tools return a structured `AgyResult` (`{success, output, model, warnings, duration_ms}`) and raise a proper MCP `ToolError` on failure (rather than an error-as-string). Each tool carries annotations (`readOnlyHint`/`openWorldHint`) and a human-readable title, and logs start/done/error events to the MCP client via an injected `Context`.
+All four tools return a structured `AgyResult` (`{success, output, model, conversation_id, usage, warnings, duration_ms}`) and raise a proper MCP `ToolError` on failure (rather than an error-as-string). Each tool carries annotations (`read_only_hint`/`open_world_hint`) and a human-readable title, and logs start/done/error events and progress to the MCP client via an injected `Context`.
 
-**Argument strictness**: `ctx: Context` is auto-injected (never a user-facing arg). `src/tools.py` must **not** use `from __future__ import annotations` — with it, FastMCP fails to detect `ctx`, exposes it as a *required* schema field, and breaks every call. Unknown/extra arguments are rejected: the arg models are built with `extra="forbid"` (`ArgModelBase.model_config` patched before registration), so tool schemas carry `additionalProperties: false` and a stray parameter raises `ToolError`. `agy_consult_with_files` validates `mode` ∈ {`inline`, `at_command`} up front.
+**Argument strictness**: `ctx: Context` is auto-injected (never a user-facing arg). `src/tools.py` must **not** use `from __future__ import annotations` — with it, `MCPServer` fails to detect `ctx`, exposes it as a *required* schema field, and breaks every call. Unknown/extra arguments are rejected: the arg models are built with `extra="forbid"` (`ArgModelBase.model_config` patched before registration), so tool schemas carry `additionalProperties: false` and a stray parameter raises `ToolError`. `agy_consult_with_files` validates `mode` ∈ {`inline`, `at_command`} up front.
 
 ### `agy_consult`
 - **Purpose**: Direct CLI bridge for simple queries (async)
-- **Parameters**: `query`, `directory`, `timeout_seconds`, `model`, `add_dirs`, `conversation_id`, `continue_last`
+- **Parameters**: `query`, `directory`, `timeout_seconds`, `model`, `add_dirs`, `conversation_id`, `continue_last`, `effort`, `agy_mode`, `agent`, `json_schema`, `disable_slash_commands`
 - **Use Case**: General questions, code analysis without file attachments
 
 ### `agy_consult_with_files`
 - **Purpose**: CLI bridge with file attachments for detailed analysis (async)
-- **Parameters**: `query`, `directory`, `files`, `timeout_seconds`, `mode`, `model`, `add_dirs`, `conversation_id`, `continue_last`
+- **Parameters**: `query`, `directory`, `files`, `timeout_seconds`, `mode`, `model`, `add_dirs`, `conversation_id`, `continue_last`, `effort`, `agy_mode`, `agent`, `json_schema`, `disable_slash_commands`
 - **Modes**: `"inline"` (default) or `"at_command"`
 - **Use Case**: File-specific analysis, multi-file comparisons, code reviews
 
 ### `agy_web_search`
 - **Purpose**: Web search queries with Antigravity CLI (async)
-- **Parameters**: `query`, `directory`, `timeout_seconds`, `model`, `add_dirs`, `conversation_id`, `continue_last`
+- **Parameters**: `query`, `directory`, `timeout_seconds`, `model`, `add_dirs`, `conversation_id`, `continue_last`, `effort`, `agy_mode`, `agent`, `json_schema`, `disable_slash_commands`
 - **Use Case**: Current information, latest docs, recent changes
 
 ### `agy_list_models`
-- **Purpose**: List models available to the Antigravity CLI (async, wraps `agy models`)
+- **Purpose**: List models available to the Antigravity CLI (async, wraps `agy models`, returns `<slug>\t<Display Name>` lines)
 - **Parameters**: none
 - **Use Case**: Discover selectable models before passing `model` to other tools
 

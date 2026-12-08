@@ -513,7 +513,8 @@ async def test_agy_list_models_delegates(tmp_path, monkeypatch):
     monkeypatch.setattr(tools.cli, "execute_antigravity_models_outcome_async", fake)
     result = await tools.agy_list_models(None)
     assert isinstance(result, tools.AgyResult)
-    assert result.output == "\n".join(_MODEL_NAMES)
+    expected_lines = [line for line in _MODELS_OUTPUT.splitlines() if "\t" in line]
+    assert result.output == "\n".join(expected_lines)
     # Listing also primes the completion cache as a side effect.
     assert tools._models_cache == _MODEL_NAMES
 
@@ -663,7 +664,10 @@ async def test_agy_consult_with_files_rejects_bad_mode(tmp_path, monkeypatch):
 def test_server_has_instructions():
     import src.tools as tools
 
-    assert tools.mcp.instructions and "agy_consult" in tools.mcp.instructions
+    assert tools.mcp.instructions
+    assert "agy_consult" in tools.mcp.instructions
+    assert "conversation_id" in tools.mcp.instructions
+    assert "usage" in tools.mcp.instructions
 
 
 # ---------------------------------------------------------------------------
