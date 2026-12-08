@@ -239,8 +239,8 @@ src/
 - **Issues**: [https://github.com/FojleRabbiRabib/Antigravity-Bridge/issues](https://github.com/FojleRabbiRabib/Antigravity-Bridge/issues)
 - **MCP Protocol**: [https://modelcontextprotocol.io/](https://modelcontextprotocol.io/)
 
-[Unreleased]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/compare/v1.2.2...HEAD
-[1.2.2]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/compare/v1.2.1...v1.2.2
+[Unreleased]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/compare/v2.0.0...HEAD
+[2.0.0]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/compare/v1.2.1...v2.0.0
 [1.2.1]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/compare/v1.2.0...v1.2.1
 [1.2.0]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/compare/v1.1.1...v1.2.0
 [1.1.1]: https://github.com/FojleRabbiRabib/Antigravity-Bridge/releases/tag/v1.1.1

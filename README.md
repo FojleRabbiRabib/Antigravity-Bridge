@@ -333,7 +333,7 @@ Zencoder menu → `Tools` → `Add Custom MCP`
 - **Adaptive Timeout**: Defaults to 600 seconds, overridable per request or via env var
 - **Attachment Guardrails**: Inline mode enforces byte/quantity caps; `@` mode delegates to Antigravity CLI
 - **Fail-Fast**: Clear error messages with simple error handling
-- **Zero Extra Dependencies**: Only `mcp>=1.22.0,<2` beyond the Antigravity CLI
+- **Zero Extra Dependencies**: Only `mcp>=2.0.0,<3` beyond the Antigravity CLI
 
 ### Module Structure
 ```
@@ -346,7 +346,7 @@ src/
 ├── command.py         # Typed agy argv builder (AgyCommand)
 ├── cli.py             # Async subprocess execution, retry, health check
 ├── observability.py   # Structured logging (text/JSON), request IDs, metrics
-└── tools.py           # MCP tool definitions (FastMCP, async)
+└── tools.py           # MCP tool definitions (MCPServer, async)
 ```
 
 ### File Handling Safeguards
